@@ -134,6 +134,7 @@ type Report = {
 };
 
 const CACHE_TTL = 15 * 60 * 1000;
+const CACHE_TTL_SEC = 15 * 60;
 const CACHE_MAX = 800;
 const cache = new Map<string, { at: number; report: Report }>();
 
@@ -146,6 +147,42 @@ const aiCache = new Map<string, { at: number; data: Record<string, unknown> }>()
 
 const GEOADDR_TTL = 6 * 60 * 60 * 1000;
 const geoAddrCache = new Map<string, { at: number; data: Record<string, unknown> }>();
+
+const FREE_FEEDS_TTL = 6 * 60 * 60 * 1000;
+const FREE_FEEDS_TTL_SEC = 6 * 60 * 60;
+const FREE_FEEDS_RETRY_TTL = 15 * 1000;
+const ABUSE_CHECK_TTL = 12 * 60 * 60 * 1000;
+const ABUSE_CHECK_TTL_SEC = 24 * 60 * 60;
+const ABUSE_BLACKLIST_TTL = 6 * 60 * 60 * 1000;
+const ABUSE_BLACKLIST_TTL_SEC = 6 * 60 * 60;
+const EDGE_CACHE_ORIGIN = "https://cache.ipspot.internal";
+
+type FreeThreatIndex = {
+  at: number;
+  ttl: number;
+  ipsumWrap: string;
+  blocklistWrap: string;
+  dropCidrs: string[];
+  dropBuckets: Map<number, Array<{ net: number; mask: number }>>;
+  sources: string[];
+};
+type FreeThreatHit = {
+  ipsum: boolean;
+  blocklistDe: boolean;
+  spamhausDrop: boolean;
+  sources: string[];
+};
+type AbuseBlacklistEntry = { conf: number; lastReportedAt: string };
+type AbuseBlacklistCache = { at: number; ttl: number; map: Map<string, AbuseBlacklistEntry> };
+
+let freeThreatCache: FreeThreatIndex | null = null;
+let freeThreatPending: Promise<FreeThreatIndex> | null = null;
+let abuseBlacklistCache: AbuseBlacklistCache | null = null;
+let abuseBlacklistPending: Promise<Map<string, AbuseBlacklistEntry> | null> | null = null;
+let abuseBlacklistBlockedUntil = 0;
+let abuseCheckBlockedUntil = 0;
+const abuseCheckCache = new Map<string, { at: number; data: any }>();
+const abuseInFlight = new Map<string, Promise<any>>();
 
 const IPV4_RE =
   /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
@@ -199,7 +236,8 @@ const RDNS_DC_WORDS = [
   "ovh", "contabo", "scaleway", "leaseweb", "m247", "racknerd", "cloudflare", "compute",
 ];
 
-const BUSINESS_WORDS = ["business", "enterprise", "corp", "corporate", "university", "college", "edu", "gov", "bank", "专线", "政企"];
+const BUSINESS_WORDS = ["business", "enterprise", "corporate", "university", "college", "school", "academic", "government", "banking", "专线", "政企"];
+const BUSINESS_DOMAIN_RE = /\.(?:edu|gov|ac)(?:\.[a-z]{2})?\b/i;
 
 const RESIDENTIAL_WORDS = [
   "telecom", "broadband", "cable", "fiber", "fibre", "dsl", "ftth",
@@ -208,12 +246,15 @@ const RESIDENTIAL_WORDS = [
   "telefonica", "orange", "deutsche telekom", "british telecom", "bt group",
   "virgin media", "sky broadband", "kpn", "ziggo", "proximus", "swisscom",
   "free sas", "sfr", "bouygues", "singtel", "starhub", "m1 limited", "myrepublic",
-  "kddi", "softbank bb", "ntt communications", "ocn", "so-net", "big-lobe",
+  "kddi", "softbank", "softbank bb", "ntt east", "ntt west", "ntt docomo", "ocn", "so-net", "biglobe", "big-lobe", "plala", "dion.ne.jp", "eonet",
   "sk broadband", "kt corporation", "lg uplus", "telstra", "optus", "tpg",
   "pldt", "globe telecom", "cht", "hinet", "chunghwa", "pccw", "hkt", "hkbn",
   "china telecom", "china unicom", "china mobile", "chinanet", "cnc group",
   "电信", "联通", "移动", "铁通", "广电", "长城宽带", "有线宽带",
 ];
+
+const RDNS_RES_RE =
+  /(?:^|[.-])(?:ppp|pppoe|ppp-bb|adsl|vdsl|xdsl|ftth|fios|docsis|dhcp|dyn|dynamic|broadband|residential|subscriber|home|cpe|hsd\d*|t-ipconnect)(?:[.-]|$)|(?:dion\.ne\.jp|bbtec\.net|ocn\.ne\.jp|so-net\.ne\.jp|biglobe\.ne\.jp|plala\.or\.jp|eonet\.ne\.jp|hinet\.net|comcast\.net|verizon\.net|t-dialin\.net)$/i;
 
 const RESIDENTIAL_ASNS = new Set([
   4134, 4812, 4837, 9808, 9394, 4538, 17964, 17621, 17622, 17816,
@@ -417,7 +458,13 @@ async function resolveDomain(domain: string): Promise<string | null> {
 
 function containsAny(text: string, words: string[]): boolean {
   const lower = text.toLowerCase();
-  return words.some((w) => lower.includes(w));
+  return words.some((w) => {
+    if (/^[a-z0-9 &.-]+$/i.test(w) && w.length <= 12 && !w.includes(".")) {
+      const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i").test(lower);
+    }
+    return lower.includes(w);
+  });
 }
 
 function asnNumber(asn: string | number | undefined): number {
@@ -761,6 +808,7 @@ function buildReport(
     radar: { human: number; bot: number } | null;
     radarEntity: RadarAsnEntity | null;
     abuseDb: any;
+    freeThreat?: FreeThreatHit;
   },
   queriedDomain?: string,
 ): Report {
@@ -768,7 +816,7 @@ function buildReport(
     ipapi, ipquery, ipapiCom, ipwho, geojs, freeip,
     ipinfo, ip2loc, ipsb, ipguide, ipapico,
     proxycheck, onionoo, sfs,
-    rdap, rirCountry, ripeRir, ripeGeo, ripeHist, shodan, radar, radarEntity, abuseDb,
+    rdap, rirCountry, ripeRir, ripeGeo, ripeHist, shodan, radar, radarEntity, abuseDb, freeThreat,
   } = d;
   const version: 4 | 6 = IPV4_RE.test(ip) ? 4 : 6;
   const ipNumeric = version === 4 ? String(ipv4ToInt(ip)) : "—";
@@ -836,6 +884,9 @@ function buildReport(
   if (radar) activeSources.push("Cloudflare Radar");
   if (shodanOk) activeSources.push("Shodan");
   if (abuseData) activeSources.push("AbuseIPDB");
+  if (freeThreat?.sources?.length) {
+    for (const s of freeThreat.sources) activeSources.push(s);
+  }
 
   const rdapInfo = extractRdapInfo(rdap);
   const rirStatsEntry = rirCountry?.data?.located_resources?.[0] || null;
@@ -1262,14 +1313,24 @@ function buildReport(
   const ipqThreat = Number(ipquery?.risk?.assessment?.threat_score) || 0;
   const ipqRisk = Number(ipquery?.risk?.risk_score) || 0;
   const abuseDbConf = Number(abuseData?.abuseConfidenceScore) || 0;
-  const abuseDbReports = Number(abuseData?.totalReports) || 0;
+  const abuseDbFromBlacklist = !!(abuseData && abuseData.fromBlacklist);
+  const abuseDbReportsRaw = abuseData && typeof abuseData.totalReports === "number" ? abuseData.totalReports : null;
+  const abuseDbReports = abuseDbReportsRaw ?? 0;
   const abuserRatio = Math.max(
     parseAbuserRatio(ipapi?.company?.abuser_score),
     parseAbuserRatio(ipapi?.asn?.abuser_score),
   );
+  const inIpsum = !!freeThreat?.ipsum;
+  const inBlocklistDe = !!freeThreat?.blocklistDe;
+  const inSpamhausDrop = !!freeThreat?.spamhausDrop;
 
   const abuseHits: string[] = [];
-  if (abuseData && abuseDbConf >= 20) abuseHits.push(`AbuseIPDB (${abuseDbReports} / ${abuseDbConf}%)`);
+  if (abuseData && abuseDbConf >= 20) {
+    abuseHits.push(abuseDbReportsRaw !== null ? `AbuseIPDB (${abuseDbReports} / ${abuseDbConf}%)` : `AbuseIPDB 黑名单 (${abuseDbConf}%)`);
+  }
+  if (inIpsum) abuseHits.push("IPsum (≥3黑名单)");
+  if (inBlocklistDe) abuseHits.push("Blocklist.de");
+  if (inSpamhausDrop) abuseHits.push("Spamhaus DROP");
   if (sfsHit) abuseHits.push(`StopForumSpam (${sfsFreq})`);
   if (ipapi?.is_abuser === true || abuserRatio >= 0.05) abuseHits.push("ipapi.is");
   if (ipqThreat > 0 || ipqRisk >= 50) abuseHits.push("ipquery.io");
@@ -1281,8 +1342,11 @@ function buildReport(
 
   const isKnownResAsn = RESIDENTIAL_ASNS.has(asnNum);
   const hasResWords = containsAny(combinedText, RESIDENTIAL_WORDS);
-  const hasBizWords =
+  const resByRdns = !!(rdns && RDNS_RES_RE.test(rdns) && !containsAny(rdns, RDNS_DC_WORDS));
+  const hasResEvidence = compType === "isp" || asnType === "isp" || isKnownResAsn || hasResWords || resByRdns;
+  const hasExplicitBiz =
     containsAny(combinedText, BUSINESS_WORDS) ||
+    BUSINESS_DOMAIN_RE.test(`${combinedText} ${hostText}`) ||
     compType === "business" ||
     compType === "education" ||
     compType === "government";
@@ -1300,44 +1364,54 @@ function buildReport(
   const isSingleHeuristicProxy =
     proxyHits.length === 1 &&
     (proxyHits[0] === "ip-api.com" || proxyHits[0] === "FreeIPAPI") &&
-    proxyChecked.length >= 3;
+    proxyChecked.length >= 2;
   const strongProxyOrAnon = isTor || vpnHits.length > 0 || (proxyHits.length > 0 && !isSingleHeuristicProxy);
   const strongResEvidence =
     (compType === "isp" && asnType === "isp") ||
     isKnownResAsn ||
+    resByRdns ||
     (compType === "isp" && !asnType) ||
     (!compType && asnType === "isp");
+  // Protect strong consumer ISP / broadband rDNS lines from a single noisy DC flag unless corroborated or explicit hosting keyword exists.
+  const effectiveDc =
+    dcByKeyword ||
+    compType === "hosting" ||
+    asnType === "hosting" ||
+    (isDc && (!hasResEvidence || dcHits.length >= 2 || (ipapi?.is_datacenter === true && !resByRdns)));
   const isDualRoleIsp =
-    ((asnType === "isp" || isKnownResAsn) && isDc) ||
-    (compType === "isp" && (isDc || asnType === "hosting"));
+    effectiveDc &&
+    !dcByKeyword &&
+    !resByRdns &&
+    (asnType === "isp" || compType === "isp" || (isKnownResAsn && dcHits.length >= 2));
 
   let type: Report["type"];
-  if (isMobile && !isDc) {
+  if (isMobile && !effectiveDc) {
     type = { code: "mobile", label: "移动网络", residential: false, confidence: "high", reason: "蜂窝移动运营商出口" };
-  } else if (isDualRoleIsp && !dcByKeyword) {
+  } else if (isDualRoleIsp) {
     type = { code: "dual_isp", label: "双 ISP 托管", residential: false, confidence: "high", reason: "ISP 段但命中机房/托管特征" };
-  } else if (isDc) {
+  } else if (effectiveDc) {
     type = { code: "datacenter", label: "机房 IP", residential: false, confidence: dcByApi ? "high" : "medium", reason: dcByApi ? "命中数据中心/云主机库" : "组织或 rDNS 命中机房特征" };
-  } else if (hasBizWords) {
+  } else if (hasExplicitBiz && !resByRdns) {
     type = { code: "business", label: "商业宽带", residential: false, confidence: "medium", reason: "企业/高校/政企专线" };
-  } else if ((compType === "isp" || asnType === "isp" || isKnownResAsn || hasResWords) && !strongProxyOrAnon) {
+  } else if (hasResEvidence) {
+    const anonSuffix = strongProxyOrAnon ? "（检测到代理/VPN 特征）" : "";
     if (isNative === false) {
       if (strongResEvidence) {
-        type = { code: "residential", label: "家宽 IP", residential: true, confidence: "medium", reason: "住宅运营商宽带但跨区广播（非原生）" };
+        type = { code: "residential", label: "家宽 IP", residential: true, confidence: "medium", reason: `住宅运营商宽带但跨区广播（非原生）${anonSuffix}` };
       } else {
-        type = { code: "dual_isp", label: "广播 ISP", residential: false, confidence: "medium", reason: "ISP 特征但跨区广播" };
+        type = { code: "dual_isp", label: "广播 ISP", residential: false, confidence: "medium", reason: `ISP 特征但跨区广播${anonSuffix}` };
       }
     } else {
       type = {
         code: "residential",
         label: "家宽 IP",
         residential: true,
-        confidence: strongResEvidence ? "high" : "medium",
-        reason: isNative === true ? "原生住宅运营商宽带" : "住宅运营商宽带",
+        confidence: strongResEvidence && !strongProxyOrAnon ? "high" : "medium",
+        reason: `${isNative === true ? "原生住宅运营商宽带" : "住宅运营商宽带"}${anonSuffix}`,
       };
     }
-  } else if (compType === "isp" || isKnownResAsn || hasResWords) {
-    type = { code: "dual_isp", label: "住宅代理", residential: false, confidence: "medium", reason: "ISP 段但命中代理/VPN" };
+  } else if (hasExplicitBiz) {
+    type = { code: "business", label: "商业宽带", residential: false, confidence: "medium", reason: "企业/高校/政企专线" };
   } else {
     type = { code: "unknown", label: "商业/未分类", residential: false, confidence: "low", reason: "缺乏家宽证据，审慎归类" };
   }
@@ -1408,27 +1482,38 @@ function buildReport(
         : "单一情报源标记代理节点";
     addScore("proxy", "代理节点", proxyDelta, proxyReason);
   }
-  if (isDc && (isTor || (isProxy && isVpn) || proxyHits.length >= 2 || vpnHits.length >= 2)) {
+  if (effectiveDc && (isTor || (isProxy && isVpn) || proxyHits.length >= 2 || vpnHits.length >= 2)) {
     addScore("dc_proxy", "机房代理叠加", 7, "机房 + 多源代理/VPN 复合高危特征");
   }
 
   const directAbuseHits = abuseHits.filter((h) => !h.startsWith("AbuseIPDB") && h !== "Crawler" && !h.startsWith("Shodan CVE"));
+  const highSeverityDirect =
+    inSpamhausDrop ||
+    inIpsum ||
+    abuserRatio >= 0.1 ||
+    ipqThreat >= 60 ||
+    shodanCompromised ||
+    sfsConf >= 50;
   if (abuseData && abuseDbConf > 0) {
     const scaled = abuseDbConf >= 20
       ? Math.min(38, Math.max(16, Math.round(10 + abuseDbConf * 0.3)))
       : Math.max(5, Math.round(abuseDbConf * 0.6));
-    addScore("abuseipdb", "AbuseIPDB 举报", scaled, `近 90 天被举报 ${abuseDbReports} 次（置信度 ${abuseDbConf}%）`, { reports: abuseDbReports, conf: abuseDbConf });
+    if (abuseDbFromBlacklist || abuseDbReportsRaw === null) {
+      addScore("abuseipdb_blacklist", "AbuseIPDB 黑名单", scaled, `命中 AbuseIPDB 高危恶意榜（置信度 ${abuseDbConf}%）`, { conf: abuseDbConf });
+    } else {
+      addScore("abuseipdb", "AbuseIPDB 举报", scaled, `近 90 天被举报 ${abuseDbReports} 次（置信度 ${abuseDbConf}%）`, { reports: abuseDbReports, conf: abuseDbConf });
+    }
     if (directAbuseHits.length > 0) {
-      const extraAbuse = abuserRatio >= 0.1 || ipqThreat >= 60 || shodanCompromised || sfsConf >= 50 ? 12 : 8;
+      const extraAbuse = highSeverityDirect ? 12 : 8;
       addScore("abuse_generic", "滥用与威胁", extraAbuse, "多源交叉命中滥用或威胁情报");
     }
   } else {
-    if (abuseData && abuseDbReports > 0) {
+    if (abuseData && abuseDbReportsRaw !== null && abuseDbReports > 0) {
       const histDelta = abuseDbReports >= 5 ? 4 : 2;
       addScore("abuse_history", "历史举报记录", histDelta, `AbuseIPDB 近 90 天存在 ${abuseDbReports} 次历史举报`, { reports: abuseDbReports });
     }
     if (directAbuseHits.length > 0) {
-      const abuseDelta = abuserRatio >= 0.1 || ipqThreat >= 60 || shodanCompromised || sfsConf >= 50 ? 24 : 16;
+      const abuseDelta = highSeverityDirect ? 24 : 16;
       addScore("abuse_generic", "滥用与威胁", abuseDelta, "命中滥用或威胁情报源");
     }
   }
@@ -1480,6 +1565,7 @@ function buildReport(
   const abuseChecked = [
     sfsOk ? "StopForumSpam" : "",
     abuseData ? "AbuseIPDB" : "",
+    ...(freeThreat?.sources || []),
     shodanOk ? "Shodan" : "",
     ipqueryOk && ipquery.risk ? "ipquery.io" : "",
     pcData ? "proxycheck.io" : "",
@@ -1487,7 +1573,7 @@ function buildReport(
   ].filter(Boolean);
 
   const abuseCleanParts: string[] = [];
-  if (abuseData) abuseCleanParts.push(`AbuseIPDB ${abuseDbReports}次(${abuseDbConf}%)`);
+  if (abuseData && abuseDbReportsRaw !== null) abuseCleanParts.push(`AbuseIPDB ${abuseDbReports}次(${abuseDbConf}%)`);
   if (sfsOk) abuseCleanParts.push(`StopForumSpam ${sfsFreq}次`);
   if (shodanOk) abuseCleanParts.push(`Shodan ${exposure.vulnsCount}漏洞`);
   if (ipqueryOk && ipquery.risk) abuseCleanParts.push(`ipquery 风险 ${ipqRisk}`);
@@ -1553,7 +1639,7 @@ function buildReport(
       checked: abuseChecked,
       hits: abuseHits,
       meta: {
-        ...(abuseData ? { abuseReports: abuseDbReports, abuseConf: abuseDbConf } : {}),
+        ...(abuseData ? { ...(abuseDbReportsRaw !== null ? { abuseReports: abuseDbReports } : {}), abuseConf: abuseDbConf } : {}),
         ...(sfsOk ? { sfsFreq } : {}),
         ...(shodanOk ? { vulns: exposure.vulnsCount } : {}),
         ...(ipqueryOk && ipquery.risk ? { ipqRisk } : {}),
@@ -1654,10 +1740,331 @@ function resolveWhenPrimaryReady(checks: Array<Promise<boolean>>): Promise<void>
   });
 }
 
+function shortKeyTag(secret: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < secret.length; i++) {
+    h ^= secret.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+async function readEdgeJson<T>(path: string): Promise<T | null> {
+  try {
+    const c = (globalThis as any).caches?.default;
+    if (!c) return null;
+    const hit = await c.match(new Request(`${EDGE_CACHE_ORIGIN}${path}`, { method: "GET" }));
+    if (!hit || !hit.ok) return null;
+    return (await hit.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function writeEdgeJson(path: string, data: unknown, ttlSec: number): Promise<void> {
+  try {
+    const c = (globalThis as any).caches?.default;
+    if (!c) return;
+    await c.put(
+      new Request(`${EDGE_CACHE_ORIGIN}${path}`, { method: "GET" }),
+      new Response(JSON.stringify(data), {
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": `public, max-age=${ttlSec}`,
+        },
+      }),
+    );
+  } catch { /* ignore */ }
+}
+
+async function fetchText(url: string, timeoutMs: number): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { "user-agent": "IPSpot/1.0 (+https://ipspot.org)" },
+    });
+    if (!res.ok) throw new Error(`feed ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildDropBuckets(cidrs: string[]): Map<number, Array<{ net: number; mask: number }>> {
+  const buckets = new Map<number, Array<{ net: number; mask: number }>>();
+  for (const cidr of cidrs) {
+    const [base, lenStr] = cidr.split("/");
+    const len = Number(lenStr);
+    if (!IPV4_RE.test(base) || !Number.isInteger(len) || len < 1 || len > 32) continue;
+    const mask = (0xffffffff << (32 - len)) >>> 0;
+    const net = (ipv4ToInt(base) & mask) >>> 0;
+    const end = (net | (~mask >>> 0)) >>> 0;
+    const firstOct = (net >>> 24) & 255;
+    const lastOct = (end >>> 24) & 255;
+    for (let oct = firstOct; oct <= lastOct; oct++) {
+      let arr = buckets.get(oct);
+      if (!arr) { arr = []; buckets.set(oct, arr); }
+      arr.push({ net, mask });
+    }
+  }
+  return buckets;
+}
+
+async function getFreeThreatIndex(): Promise<FreeThreatIndex> {
+  if (freeThreatCache && Date.now() - freeThreatCache.at < freeThreatCache.ttl) {
+    return freeThreatCache;
+  }
+  if (freeThreatPending) return freeThreatPending;
+
+  freeThreatPending = (async () => {
+    const edgeHit = await readEdgeJson<{
+      ipsumWrap: string;
+      blocklistWrap: string;
+      dropCidrs: string[];
+      sources: string[];
+    }>("/__feeds/v1/free-threat-index");
+    if (edgeHit && Array.isArray(edgeHit.sources) && edgeHit.sources.length) {
+      const idx: FreeThreatIndex = {
+        at: Date.now(),
+        ttl: FREE_FEEDS_TTL,
+        ipsumWrap: String(edgeHit.ipsumWrap || ""),
+        blocklistWrap: String(edgeHit.blocklistWrap || ""),
+        dropCidrs: edgeHit.dropCidrs || [],
+        dropBuckets: buildDropBuckets(edgeHit.dropCidrs || []),
+        sources: edgeHit.sources,
+      };
+      freeThreatCache = idx;
+      return idx;
+    }
+
+    const [ipsumTxt, blocklistTxt, dropTxt] = await Promise.all([
+      fetchText("https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt", 2900).catch(() => ""),
+      fetchText("https://lists.blocklist.de/lists/all.txt", 2900).catch(() => ""),
+      fetchText("https://www.spamhaus.org/drop/drop.txt", 2900).catch(() => ""),
+    ]);
+
+    const wrap = (raw: string) => {
+      const cleaned = raw.replace(/\r/g, "").trim();
+      return cleaned ? `\n${cleaned}\n` : "";
+    };
+    const ipsumWrap = wrap(ipsumTxt);
+    const blocklistWrap = wrap(blocklistTxt);
+    const dropCidrs: string[] = [];
+    if (dropTxt) {
+      for (const line of dropTxt.split(/\r?\n/)) {
+        const cidr = line.split(";")[0].trim();
+        if (cidr.includes("/") && !cidr.startsWith(";")) dropCidrs.push(cidr);
+      }
+    }
+    const sources: string[] = [];
+    if (ipsumWrap) sources.push("IPsum");
+    if (blocklistWrap) sources.push("Blocklist.de");
+    if (dropCidrs.length) sources.push("Spamhaus DROP");
+
+    const idx: FreeThreatIndex = {
+      at: Date.now(),
+      ttl: sources.length ? FREE_FEEDS_TTL : FREE_FEEDS_RETRY_TTL,
+      ipsumWrap,
+      blocklistWrap,
+      dropCidrs,
+      dropBuckets: buildDropBuckets(dropCidrs),
+      sources,
+    };
+    freeThreatCache = idx;
+    if (sources.length) {
+      await writeEdgeJson(
+        "/__feeds/v1/free-threat-index",
+        { ipsumWrap, blocklistWrap, dropCidrs, sources },
+        FREE_FEEDS_TTL_SEC,
+      );
+    }
+    return idx;
+  })().finally(() => {
+    freeThreatPending = null;
+  });
+
+  return freeThreatPending;
+}
+
+function matchFreeThreatIndex(ip: string, idx: FreeThreatIndex | null): FreeThreatHit {
+  if (!idx || !idx.sources.length || !IPV4_RE.test(ip)) {
+    return { ipsum: false, blocklistDe: false, spamhausDrop: false, sources: idx?.sources || [] };
+  }
+  const needle = `\n${ip}\n`;
+  const ipsum = !!(idx.ipsumWrap && idx.ipsumWrap.includes(needle));
+  const blocklistDe = !!(idx.blocklistWrap && idx.blocklistWrap.includes(needle));
+  let spamhausDrop = false;
+  if (idx.dropBuckets.size) {
+    const ipInt = ipv4ToInt(ip);
+    const candidates = idx.dropBuckets.get((ipInt >>> 24) & 255);
+    if (candidates) {
+      for (const c of candidates) {
+        if (((ipInt & c.mask) >>> 0) === c.net) {
+          spamhausDrop = true;
+          break;
+        }
+      }
+    }
+  }
+  return { ipsum, blocklistDe, spamhausDrop, sources: idx.sources };
+}
+
+function nextAbuseResetDelayMs(retryAfterHeader: string | null): number {
+  const sec = Number(retryAfterHeader);
+  if (Number.isFinite(sec) && sec > 0) return Math.min(sec * 1000, 12 * 60 * 60 * 1000);
+  const now = new Date();
+  const nextUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 2, 0);
+  return Math.max(5 * 60 * 1000, Math.min(nextUtc - Date.now(), 2 * 60 * 60 * 1000));
+}
+
+async function getAbuseBlacklist(abuseKey: string): Promise<Map<string, AbuseBlacklistEntry> | null> {
+  if (!abuseKey) return null;
+  if (abuseBlacklistCache && Date.now() - abuseBlacklistCache.at < abuseBlacklistCache.ttl) {
+    return abuseBlacklistCache.map;
+  }
+  if (Date.now() < abuseBlacklistBlockedUntil) return abuseBlacklistCache?.map || null;
+  if (abuseBlacklistPending) return abuseBlacklistPending;
+
+  const edgePath = `/__abusedb/blacklist/v1/${shortKeyTag(abuseKey)}`;
+  abuseBlacklistPending = (async () => {
+    const edgeHit = await readEdgeJson<Array<[string, number, string]>>(edgePath);
+    if (Array.isArray(edgeHit) && edgeHit.length) {
+      const map = new Map<string, AbuseBlacklistEntry>();
+      for (const [ipAddr, conf, lastAt] of edgeHit) map.set(ipAddr, { conf, lastReportedAt: lastAt });
+      abuseBlacklistCache = { at: Date.now(), ttl: ABUSE_BLACKLIST_TTL, map };
+      return map;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1600);
+    try {
+      const res = await fetch("https://api.abuseipdb.com/api/v2/blacklist?confidenceMinimum=50&limit=10000", {
+        signal: controller.signal,
+        headers: { key: abuseKey, accept: "application/json", "user-agent": "IPSpot/1.0 (+https://ipspot.org)" },
+      });
+      if (res.status === 429) {
+        abuseBlacklistBlockedUntil = Date.now() + nextAbuseResetDelayMs(res.headers.get("retry-after"));
+        return abuseBlacklistCache?.map || null;
+      }
+      if (!res.ok) return abuseBlacklistCache?.map || null;
+      const jsonBody = await res.json();
+      const rows = Array.isArray(jsonBody?.data) ? jsonBody.data : [];
+      const compact: Array<[string, number, string]> = [];
+      const map = new Map<string, AbuseBlacklistEntry>();
+      for (const row of rows) {
+        const ipAddr = typeof row?.ipAddress === "string" ? row.ipAddress : "";
+        const conf = Number(row?.abuseConfidenceScore) || 0;
+        const lastAt = String(row?.lastReportedAt || "");
+        if (ipAddr && conf >= 50) {
+          compact.push([ipAddr, conf, lastAt]);
+          map.set(ipAddr, { conf, lastReportedAt: lastAt });
+        }
+      }
+      if (compact.length) {
+        abuseBlacklistCache = { at: Date.now(), ttl: ABUSE_BLACKLIST_TTL, map };
+        await writeEdgeJson(edgePath, compact, ABUSE_BLACKLIST_TTL_SEC);
+      }
+      return map;
+    } catch {
+      return abuseBlacklistCache?.map || null;
+    } finally {
+      clearTimeout(timer);
+    }
+  })().finally(() => {
+    abuseBlacklistPending = null;
+  });
+
+  return abuseBlacklistPending;
+}
+
+async function lookupAbuseIpDb(ip: string, abuseKey: string, skipCheck = false): Promise<any> {
+  if (!abuseKey) return null;
+
+  const memHit = abuseCheckCache.get(ip);
+  if (memHit && Date.now() - memHit.at < ABUSE_CHECK_TTL) return memHit.data;
+
+  const encoded = encodeURIComponent(ip);
+  const edgePath = `/__abusedb/check/v1/${encoded}`;
+  const edgeHit = await readEdgeJson<any>(edgePath);
+  if (edgeHit?.data && typeof edgeHit.data.abuseConfidenceScore === "number") {
+    setBoundedCache(abuseCheckCache, 3000, ip, { at: Date.now(), data: edgeHit });
+    return edgeHit;
+  }
+
+  const blMap = await getAbuseBlacklist(abuseKey).catch(() => null);
+  const blEntry = blMap?.get(ip);
+  if (blEntry) {
+    const blData = {
+      data: {
+        ipAddress: ip,
+        abuseConfidenceScore: blEntry.conf,
+        totalReports: null,
+        lastReportedAt: blEntry.lastReportedAt,
+        fromBlacklist: true,
+      },
+    };
+    setBoundedCache(abuseCheckCache, 3000, ip, { at: Date.now(), data: blData });
+    return blData;
+  }
+
+  if (skipCheck || Date.now() < abuseCheckBlockedUntil) return null;
+
+  const pending = abuseInFlight.get(ip);
+  if (pending) return pending;
+
+  const job = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(
+        `https://api.abuseipdb.com/api/v2/check?ipAddress=${encoded}&maxAgeInDays=90`,
+        {
+          signal: controller.signal,
+          headers: {
+            key: abuseKey,
+            accept: "application/json",
+            "user-agent": "IPSpot/1.0 (+https://ipspot.org)",
+          },
+        },
+      );
+      if (res.status === 429) {
+        abuseCheckBlockedUntil = Date.now() + nextAbuseResetDelayMs(res.headers.get("retry-after"));
+        return null;
+      }
+      if (!res.ok) return null;
+      const body = await res.json();
+      if (body?.data && typeof body.data.abuseConfidenceScore === "number") {
+        setBoundedCache(abuseCheckCache, 3000, ip, { at: Date.now(), data: body });
+        await writeEdgeJson(edgePath, body, ABUSE_CHECK_TTL_SEC);
+        return body;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  })().finally(() => {
+    abuseInFlight.delete(ip);
+  });
+
+  abuseInFlight.set(ip, job);
+  return job;
+}
+
+function isCrawlerRequest(req: Request): boolean {
+  if (req.headers.get("purpose") === "prefetch" || req.headers.get("sec-purpose") === "prefetch") return true;
+  const ua = req.headers.get("user-agent") || "";
+  return /(?:googlebot|bingbot|bytespider|gptbot|claudebot|petalbot|ahrefsbot|semrushbot|yandexbot|baiduspider|slurp|duckduckbot)/i.test(ua);
+}
+
 async function fetchFresh(
   ip: string,
   queriedDomain?: string,
   env?: Record<string, unknown>,
+  opts?: { skipAbuseCheck?: boolean },
 ): Promise<Report> {
   const startedAt = Date.now();
   const encoded = encodeURIComponent(ip);
@@ -1734,9 +2141,8 @@ async function fetchFresh(
   const ripeHistP = fetchJson(`https://stat.ripe.net/data/routing-history/data.json?resource=${encoded}&min_peers=10`, 3000).catch(() => null);
   const rirCountryP = fetchJson(`https://stat.ripe.net/data/rir-stats-country/data.json?resource=${encoded}`, 3000).catch(() => null);
   const shodanP = IPV4_RE.test(ip) ? fetchJson(`https://internetdb.shodan.io/${encoded}`, 3000).catch(() => null) : Promise.resolve(null);
-  const abuseDbP = abuseKey
-    ? fetchJson(`https://api.abuseipdb.com/api/v2/check?ipAddress=${encoded}&maxAgeInDays=90`, 3000, { key: abuseKey }).catch(() => null)
-    : Promise.resolve(null);
+  const freeThreatP = IPV4_RE.test(ip) ? getFreeThreatIndex().catch(() => null) : Promise.resolve(null);
+  const abuseDbP = abuseKey ? lookupAbuseIpDb(ip, abuseKey, !!opts?.skipAbuseCheck).catch(() => null) : Promise.resolve(null);
 
   const radarP = earlyAsnPromise.then((asn) => (asn ? fetchRadarBotClass(asn, env) : null));
   const radarEntityP = earlyAsnPromise.then((asn) => (asn ? fetchRadarAsnEntity(asn, env) : null));
@@ -1774,7 +2180,7 @@ async function fetchFresh(
     ipapi, ipquery, ipapiCom, ipwho, geojs, freeip,
     ipinfo, ip2loc, ipsb, ipguide, ipapico,
     proxycheck, onionoo, sfs,
-    rdap, ripeRir, ripeGeo, ripeHist, rirCountryRaw, shodan, abuseDb,
+    rdap, ripeRir, ripeGeo, ripeHist, rirCountryRaw, shodan, freeThreatIdx, abuseDb,
     radar, radarEntity,
   ] = await Promise.all([
     withSoftDeadline(ipapiP, remaining, null),
@@ -1797,6 +2203,7 @@ async function fetchFresh(
     withSoftDeadline(ripeHistP, remaining, null),
     withSoftDeadline(rirCountryP, remaining, null),
     withSoftDeadline(shodanP, remaining, null),
+    withSoftDeadline(freeThreatP, remaining, null),
     withSoftDeadline(abuseDbP, remaining, null),
     withSoftDeadline(radarP, remaining, null),
     withSoftDeadline(radarEntityP, remaining, null),
@@ -1820,6 +2227,7 @@ async function fetchFresh(
   const rdapQuickCC = extractRdapInfo(rdap).countryCode;
   const needRirCountry = !rdapQuickCC && !normalizeCountryCode(ripeRir?.data?.rirs?.[0]?.country);
   const rirCountry = needRirCountry ? rirCountryRaw : null;
+  const freeThreat = matchFreeThreatIndex(ip, freeThreatIdx);
 
   return buildReport(
     ip,
@@ -1827,7 +2235,7 @@ async function fetchFresh(
       ipapi, ipquery, ipapiCom, ipwho, geojs, freeip,
       ipinfo, ip2loc, ipsb, ipguide, ipapico,
       proxycheck, onionoo, sfs,
-      rdap, rirCountry, ripeRir, ripeGeo, ripeHist, shodan, radar, radarEntity, abuseDb,
+      rdap, rirCountry, ripeRir, ripeGeo, ripeHist, shodan, radar, radarEntity, abuseDb, freeThreat,
     },
     queriedDomain,
   );
@@ -1838,16 +2246,33 @@ function cacheReport(ip: string, report: Report) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
   }
-  cache.set(ip, { at: Date.now(), report });
+  const cleanReport = report.queriedDomain ? { ...report } : report;
+  delete cleanReport.queriedDomain;
+  cache.set(ip, { at: Date.now(), report: cleanReport });
 }
 
-async function lookup(ip: string, queriedDomain?: string, env?: Record<string, unknown>): Promise<Report> {
+async function lookup(
+  ip: string,
+  queriedDomain?: string,
+  env?: Record<string, unknown>,
+  opts?: { skipAbuseCheck?: boolean },
+): Promise<Report> {
   const hit = cache.get(ip);
   if (hit && Date.now() - hit.at < CACHE_TTL) {
     return queriedDomain ? { ...hit.report, queriedDomain } : hit.report;
   }
-  const report = await fetchFresh(ip, queriedDomain, env);
+
+  const edgeReportPath = `/__report/v3/${encodeURIComponent(ip)}`;
+  const edgeHit = await readEdgeJson<Report>(edgeReportPath);
+  if (edgeHit && edgeHit.ok) {
+    cacheReport(ip, edgeHit);
+    return queriedDomain ? { ...edgeHit, queriedDomain } : edgeHit;
+  }
+
+  const report = await fetchFresh(ip, queriedDomain, env, opts);
   cacheReport(ip, report);
+  const { queriedDomain: _omitDomain, connection: _omitConn, ...edgePayload } = report;
+  await writeEdgeJson(edgeReportPath, edgePayload, CACHE_TTL_SEC);
   return report;
 }
 
@@ -1980,7 +2405,7 @@ function classifyIpProfile(report: Report): IpProfileCategory {
 
   if (report.type.code === "residential") {
     if (isBroadcast) return "broadcast_residential";
-    if (hasAbuse || fraud > 20 || reports >= 3) return "native_residential_risky";
+    if (hasAnon || hasAbuse || fraud > 20 || reports >= 3) return "native_residential_risky";
     return "native_residential_clean";
   }
   if (report.type.code === "dual_isp") return "dual_isp";
@@ -2019,7 +2444,7 @@ function buildRuleBasedAnalysis(report: Report, clientEnv: any, lang: Lang): str
         envWarn.length ? `IP is clean; fix local browser mismatches (${envWarn.join(", ")}) to stay consistent.` : "Clean network baseline; keep system timezone and language aligned with exit country.",
       ],
       native_residential_risky: [
-        `Polluted native residential IP (${asnLabel}, ${locCC}); risk ${fraud}% / purity ${trust}/100 due to abuse history (${reports} reports, ${conf}% conf${hitNames.length ? `; signals: ${hitNames.join(", ")}` : ""}).`,
+        `Polluted native residential IP (${asnLabel}, ${locCC}); risk ${fraud}% / purity ${trust}/100 (${reports > 0 || conf > 0 ? `${reports} abuse reports, ${conf}% conf` : "residential IP flagged"}${hitNames.length ? `; signals: ${hitNames.join(", ")}` : ""}).`,
         "Use with caution — residential ASN helps, but existing abuse flags can trigger Cloudflare challenges or secondary login checks.",
         "Not ideal for high-value sign-ups or payments; limit to low-sensitivity browsing unless replaced with a cleaner IP.",
         envWarn.length ? `Also resolve local warnings (${envWarn.join(", ")}) and rotate to a clean unflagged residential IP for sensitive tasks.` : "Rotate to a clean residential IP without AbuseIPDB/spam flags before creating key accounts.",
@@ -2079,7 +2504,7 @@ function buildRuleBasedAnalysis(report: Report, clientEnv: any, lang: Lang): str
         envWarn.length ? `IP 本身純淨，請對齊本機環境差異（${envWarn.join("、")}）。` : "目前網路基線極佳，保持時區、語言與出口地區一致即可。",
       ],
       native_residential_risky: [
-        `原生家寬 IP 但存在污染記錄（${asnLabel} · ${locCC}，風險 ${fraud}% / 純淨分 ${trust}；近90天舉報 ${reports} 次 / 置信度 ${conf}%${hitNames.length ? `，命中：${hitNames.join("、")}` : ""}）。`,
+        `原生家寬 IP 但存在代理或污染記錄（${asnLabel} · ${locCC}，風險 ${fraud}% / 純淨分 ${trust}；${reports > 0 || conf > 0 ? `近90天舉報 ${reports} 次 / 置信度 ${conf}%` : "風險訊號觸發"}${hitNames.length ? `，命中：${hitNames.join("、")}` : ""}）。`,
         "謹慎可用 — 雖屬原生家寬，但歷史濫用權重仍可能觸發 Cloudflare 驗證或二次登入檢查。",
         "不建議用於新起號或大額支付，僅限低敏瀏覽，敏感業務建議更換無舉報家寬。",
         envWarn.length ? `請一併修正本機偏差（${envWarn.join("、")}），敏感帳號建議改用未受污染的家寬。` : "敏感業務建議重新撥號換取無舉報記錄的新鮮家寬段。",
@@ -2139,7 +2564,7 @@ function buildRuleBasedAnalysis(report: Report, clientEnv: any, lang: Lang): str
         envWarn.length ? `IP自体は良好です。ローカル環境の差異（${envWarn.join("・")}）を整えてください。` : "環境は良好です。端末のタイムゾーンと言語を接続国と一致させて維持してください。",
       ],
       native_residential_risky: [
-        `汚染履歴のあるネイティブ住宅IP（${asnLabel}・${locCC}、リスク ${fraud}% / 純度 ${trust}/100；報告 ${reports}件 / 信頼度 ${conf}%）。`,
+        `プロキシまたは汚染履歴のあるネイティブ住宅IP（${asnLabel}・${locCC}、リスク ${fraud}% / 純度 ${trust}/100；${reports > 0 || conf > 0 ? `報告 ${reports}件 / 信頼度 ${conf}%` : `検知: ${hitNames.join(",") || "risk"}`}）。`,
         "注意が必要 — 住宅回線ではあるものの、過去の不正報告により検証要求が出やすい状態です。",
         "新規アカウント作成や決済には不向きです。低リスクな閲覧に留めてください。",
         envWarn.length ? `端末の差異（${envWarn.join("・")}）も解消し、重要用途は未汚染の住宅IPへ変更を推奨します。` : "重要アカウント用途では再接続等で別のクリーンな住宅IPに切り替えてください。",
@@ -2198,7 +2623,7 @@ function buildRuleBasedAnalysis(report: Report, clientEnv: any, lang: Lang): str
       envWarn.length ? `IP 本身质量极佳，建议修正本机环境偏差（${envWarn.join("、")}）以防浏览器指纹关联。` : "当前出口与纯洁度状态极佳，保持本机时区、语言与出口国一致即可长期使用。",
     ],
     native_residential_risky: [
-      `原生家宽但存在污染记录（${asnLabel} · ${locCC}，风险 ${fraud}% / 纯净分 ${trust}；近 90 天举报 ${reports} 次 / 置信度 ${conf}%${hitNames.length ? `，命中：${hitNames.join("、")}` : ""}）。`,
+      `原生家宽但存在代理或污染记录（${asnLabel} · ${locCC}，风险 ${fraud}% / 纯净分 ${trust}；${reports > 0 || conf > 0 ? `近 90 天举报 ${reports} 次 / 置信度 ${conf}%` : "触发风控信号"}${hitNames.length ? `，命中：${hitNames.join("、")}` : ""}）。`,
       "谨慎可用 — 原生家宽有一定容错，但已有滥用记录在高峰期易触发 Cloudflare 或二次人机校验。",
       "不建议高价值操作 — 可用于普通信息检索，涉及新号冷启动、广告户或大额支付建议先行更换纯净家宽。",
       envWarn.length ? `请同步处理本机偏差（${envWarn.join("、")}）；核心业务建议重新拨号获取无举报记录的家宽段。` : "如条件允许建议重拨换取 0 举报/0 威胁命中的干净原生家宽段。",
@@ -2635,7 +3060,7 @@ export async function handler(req: Request, env?: Record<string, unknown>): Prom
   }
 
   try {
-    const report = await lookup(ip, queriedDomain, env);
+    const report = await lookup(ip, queriedDomain, env, { skipAbuseCheck: isCrawlerRequest(req) });
     const conn = connectionMetaFromReq(req);
     return json(conn ? { ...report, connection: conn } : report);
   } catch {
