@@ -1336,7 +1336,6 @@ function buildReport(
   if (ipqThreat > 0 || ipqRisk >= 50) abuseHits.push("ipquery.io");
   if (pcIsCompromised) abuseHits.push("proxycheck (Compromised)");
   if (shodanCompromised) abuseHits.push("Shodan (malware/botnet)");
-  if (exposure.vulnsCount >= 3) abuseHits.push(`Shodan CVE:${exposure.vulnsCount}`);
   if (isCrawler) abuseHits.push("Crawler");
   const isAbuser = abuseHits.length > 0;
 
@@ -1361,11 +1360,17 @@ function buildReport(
     shodanOk ? "Shodan" : "",
   ].filter(Boolean);
 
+  const shodanPassiveProxyOnly =
+    proxyHits.length === 1 &&
+    proxyHits[0] === "Shodan" &&
+    !shodanProxyPort &&
+    !shodanTagsLower.includes("open-proxy");
   const isSingleHeuristicProxy =
     proxyHits.length === 1 &&
-    (proxyHits[0] === "ip-api.com" || proxyHits[0] === "FreeIPAPI") &&
-    proxyChecked.length >= 2;
-  const strongProxyOrAnon = isTor || vpnHits.length > 0 || (proxyHits.length > 0 && !isSingleHeuristicProxy);
+    proxyChecked.length >= 2 &&
+    (proxyHits[0] === "ip-api.com" || proxyHits[0] === "FreeIPAPI" || shodanPassiveProxyOnly);
+  const hasStrongProxy = proxyHits.length >= 2 || (proxyHits.length === 1 && !isSingleHeuristicProxy);
+  const strongProxyOrAnon = isTor || vpnHits.length > 0 || hasStrongProxy;
   const strongResEvidence =
     (compType === "isp" && asnType === "isp") ||
     isKnownResAsn ||
@@ -1416,6 +1421,23 @@ function buildReport(
     type = { code: "unknown", label: "商业/未分类", residential: false, confidence: "low", reason: "缺乏家宽证据，审慎归类" };
   }
 
+  let inferredOrgType = "";
+  if (type.code === "datacenter") inferredOrgType = "hosting";
+  else if (type.code === "residential" || type.code === "mobile") inferredOrgType = "isp";
+  else if (type.code === "dual_isp") inferredOrgType = effectiveDc ? "hosting" : "isp";
+  else if (type.code === "business") {
+    if (/\b(?:university|college|school|academic)\b|\.(?:edu|ac)(?:\.[a-z]{2})?\b/i.test(`${combinedText} ${hostText}`)) inferredOrgType = "education";
+    else if (/\bgovernment\b|\.gov(?:\.[a-z]{2})?\b/i.test(`${combinedText} ${hostText}`)) inferredOrgType = "government";
+    else if (/\bbanking\b/i.test(combinedText)) inferredOrgType = "banking";
+    else inferredOrgType = "business";
+  }
+  const effectiveCompType = compType || asnType || inferredOrgType;
+  const effectiveAsnType = asnType || inferredOrgType;
+  if (!company.type && effectiveCompType) {
+    company.type = effectiveCompType;
+    company.typeLabel = companyTypeLabel(effectiveCompType);
+  }
+
   let humanRatio: RadarBotData;
   if (radar) {
     humanRatio = { human: radar.human, bot: radar.bot, source: "cloudflare-radar" };
@@ -1450,8 +1472,8 @@ function buildReport(
     addScore("baseline_residential", "网络基线", type.confidence === "high" ? 5 : 9, isNative === false ? "非原生住宅宽带基线" : "原生住宅宽带基线");
   } else if (type.code === "mobile") addScore("baseline_mobile", "网络基线", 14, "移动蜂窝 CGNAT 共享出口");
   else if (type.code === "business") addScore("baseline_business", "网络基线", 18, "企业/机构商用网络");
-  else if (type.code === "dual_isp") addScore("baseline_dual_isp", "网络基线", 26, "双 ISP / 广播托管段");
-  else if (type.code === "datacenter") addScore("baseline_datacenter", "网络基线", 33, "数据中心 / 云主机网络");
+  else if (type.code === "dual_isp") addScore("baseline_dual_isp", "网络基线", 25, "双 ISP / 广播托管段");
+  else if (type.code === "datacenter") addScore("baseline_datacenter", "网络基线", 32, "数据中心 / 云主机网络");
   else addScore("baseline_unknown", "网络基线", 22, "归属证据不足审慎基线");
 
   if (radar) {
@@ -1459,14 +1481,15 @@ function buildReport(
       if (radar.bot >= 85) addScore("radar_bot", "ASN 机器流量", 8, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
       else if (radar.bot >= 70) addScore("radar_bot", "ASN 机器流量", 4, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
     } else if (radar.bot >= 20) {
-      const botDelta = Math.min(12, Math.max(1, Math.round((radar.bot - 15) * 0.16)));
+      const botDelta = Math.min(8, Math.max(1, Math.round((radar.bot - 15) * 0.1)));
       addScore("radar_bot", "ASN 机器流量", botDelta, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
     }
   }
 
   const broadcastRegCC = prefixRegisteredCC || registeredCC;
   if (isNative === false) {
-    addScore("broadcast", "跨区广播", 14, `注册国 ${broadcastRegCC} ≠ 定位国 ${loc.cc}`, { reg: broadcastRegCC, loc: loc.cc });
+    const broadcastDelta = (type.code === "residential" || type.code === "mobile") ? 14 : 9;
+    addScore("broadcast", "跨区广播", broadcastDelta, `注册国 ${broadcastRegCC} ≠ 定位国 ${loc.cc}`, { reg: broadcastRegCC, loc: loc.cc });
   }
   if (isTor) addScore("tor", "Tor 节点", 45, "命中 Tor 匿名出口");
   if (isVpn) {
@@ -1474,7 +1497,7 @@ function buildReport(
     addScore("vpn", "VPN 出口", vpnDelta, vpnHits.length >= 2 ? "多源命中 VPN 出口节点" : "单一情报源标记 VPN 出口");
   }
   if (isProxy) {
-    const proxyDelta = proxyHits.length >= 2 ? 22 : isSingleHeuristicProxy ? 7 : 12;
+    const proxyDelta = proxyHits.length >= 2 ? 22 : isSingleHeuristicProxy ? 6 : 12;
     const proxyReason = proxyHits.length >= 2
       ? "多源命中公开代理或转发节点"
       : isSingleHeuristicProxy
@@ -1482,11 +1505,11 @@ function buildReport(
         : "单一情报源标记代理节点";
     addScore("proxy", "代理节点", proxyDelta, proxyReason);
   }
-  if (effectiveDc && (isTor || (isProxy && isVpn) || proxyHits.length >= 2 || vpnHits.length >= 2)) {
+  if (effectiveDc && (isTor || proxyHits.length >= 2 || vpnHits.length >= 2 || (hasStrongProxy && vpnHits.length >= 1))) {
     addScore("dc_proxy", "机房代理叠加", 7, "机房 + 多源代理/VPN 复合高危特征");
   }
 
-  const directAbuseHits = abuseHits.filter((h) => !h.startsWith("AbuseIPDB") && h !== "Crawler" && !h.startsWith("Shodan CVE"));
+  const directAbuseHits = abuseHits.filter((h) => !h.startsWith("AbuseIPDB") && h !== "Crawler");
   const highSeverityDirect =
     inSpamhausDrop ||
     inIpsum ||
@@ -1513,7 +1536,7 @@ function buildReport(
       addScore("abuse_history", "历史举报记录", histDelta, `AbuseIPDB 近 90 天存在 ${abuseDbReports} 次历史举报`, { reports: abuseDbReports });
     }
     if (directAbuseHits.length > 0) {
-      const abuseDelta = highSeverityDirect ? 24 : 16;
+      const abuseDelta = (directAbuseHits.length >= 2 && highSeverityDirect) ? 28 : highSeverityDirect ? 24 : 16;
       addScore("abuse_generic", "滥用与威胁", abuseDelta, "命中滥用或威胁情报源");
     }
   }
@@ -1521,7 +1544,8 @@ function buildReport(
   if (isCrawler) addScore("crawler", "爬虫来源", 10, "命中商业/抓取爬虫库");
   if (exposure.vulnsCount >= 3) addScore("vulns", "暴露面漏洞", 6, `Shodan 发现 ${exposure.vulnsCount} 个已知漏洞特征`, { count: exposure.vulnsCount });
 
-  const riskPorts = exposure.ports.filter((p) => p !== 53 && p !== 80 && p !== 443);
+  const HIGH_RISK_PORTS = new Set([22, 23, 1080, 1194, 1723, 2375, 3128, 3389, 5900, 8080, 8118, 9050, 51820]);
+  const riskPorts = exposure.ports.filter((p) => HIGH_RISK_PORTS.has(p));
   if (type.code !== "residential" && riskPorts.length > 0) {
     const portDelta = riskPorts.length >= 3 ? 4 : 2;
     addScore("open_ports", "管理/代理端口暴露", portDelta, `开放端口 ${riskPorts.slice(0, 4).join(", ")}`, { ports: riskPorts.slice(0, 4).join(", ") });
@@ -1675,7 +1699,7 @@ function buildReport(
     },
     network: {
       asn: asnStr,
-      asnType: asnType ? companyTypeLabel(asnType) : "—",
+      asnType: effectiveAsnType ? companyTypeLabel(effectiveAsnType) : "—",
       org: orgStr,
       isp: ispStr,
       route,
@@ -2054,6 +2078,22 @@ async function lookupAbuseIpDb(ip: string, abuseKey: string, skipCheck = false):
   return job;
 }
 
+async function fetchRdapResilient(encodedIp: string): Promise<any> {
+  try {
+    const r = await fetchJson(`https://rdap.org/ip/${encodedIp}`, 1500);
+    if (r && typeof r === "object" && (r.country || r.name || r.cidr0_cidrs || r.startAddress)) return r;
+  } catch { /* fallback to direct regional RDAP mirrors */ }
+  try {
+    return await Promise.any([
+      fetchJson(`https://rdap.db.ripe.net/ip/${encodedIp}`, 1600).then((x) => (extractRdapInfo(x).countryCode ? x : Promise.reject())),
+      fetchJson(`https://rdap.arin.net/registry/ip/${encodedIp}`, 1600).then((x) => (extractRdapInfo(x).countryCode ? x : Promise.reject())),
+      fetchJson(`https://rdap.apnic.net/ip/${encodedIp}`, 1600).then((x) => (extractRdapInfo(x).countryCode ? x : Promise.reject())),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
 function isCrawlerRequest(req: Request): boolean {
   if (req.headers.get("purpose") === "prefetch" || req.headers.get("sec-purpose") === "prefetch") return true;
   const ua = req.headers.get("user-agent") || "";
@@ -2134,7 +2174,7 @@ async function fetchFresh(
   const proxycheckP = fetchJson(`https://proxycheck.io/v2/${encoded}?vpn=1&asn=1${pcKey ? `&key=${encodeURIComponent(pcKey)}` : ""}`, 3400).catch(() => null);
   const onionooP = fetchJson(`https://onionoo.torproject.org/details?search=${encoded}&limit=1`, 3400).catch(() => null);
   const sfsP = fetchJson(`https://api.stopforumspam.org/api?ip=${encoded}&json`, 3000).catch(() => null);
-  const rdapP = fetchJson(`https://rdap.org/ip/${encoded}`, 3500).catch(() => null);
+  const rdapP = fetchRdapResilient(encoded).catch(() => null);
   const ripeRirP = fetchJson(`https://stat.ripe.net/data/rir/data.json?resource=${encoded}`, 3500).catch(() => null);
   const ripeGeoP = fetchJson(`https://stat.ripe.net/data/maxmind-geo-lite/data.json?resource=${encoded}`, 3500).catch(() => null);
   // All IP-only RIR/history lookups run concurrently in wave 1; Radar starts early on first resolved ASN.
@@ -2172,8 +2212,8 @@ async function fetchFresh(
   // Wait until at least one primary GeoIP source succeeds (or all primary sources fail).
   await resolveWhenPrimaryReady(primaryChecks);
 
-  // Single bounded budget (~3.0s total) for remaining feeds & Radar; never serialize extra waterfalls.
-  const totalBudgetMs = 3000;
+  // Single bounded budget (~3.2s total) for remaining feeds & Radar; never serialize extra waterfalls.
+  const totalBudgetMs = 3200;
   const remaining = Math.max(400, totalBudgetMs - (Date.now() - startedAt));
 
   const [
@@ -2262,7 +2302,7 @@ async function lookup(
     return queriedDomain ? { ...hit.report, queriedDomain } : hit.report;
   }
 
-  const edgeReportPath = `/__report/v3/${encodeURIComponent(ip)}`;
+  const edgeReportPath = `/__report/v4/${encodeURIComponent(ip)}`;
   const edgeHit = await readEdgeJson<Report>(edgeReportPath);
   if (edgeHit && edgeHit.ok) {
     cacheReport(ip, edgeHit);

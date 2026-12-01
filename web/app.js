@@ -1908,8 +1908,8 @@ const fpEngine = {
         if (done) return; done = true;
         try { pc.close(); } catch {}
         const list = [...ips];
-        if (!list.length) resolve({ type: "none", ips: [], leak: false });
-        else if (httpIp && list.some((x) => x !== httpIp)) resolve({ type: "leak", ips: list, leak: true });
+        if (!list.length || !httpIp) resolve({ type: "none", ips: list, leak: false });
+        else if (list.some((x) => x !== httpIp)) resolve({ type: "leak", ips: list, leak: true });
         else resolve({ type: "match", ips: list, leak: false });
       };
       try { pc.createDataChannel("p"); } catch {}
@@ -1923,9 +1923,11 @@ const fpEngine = {
     });
   },
   async evaluateWithReport(r) {
+    const isOwnReport = !state.lastQuery || (state.own && state.own.ip === r?.ip);
+    const webrtcCompareIp = isOwnReport ? (r?.ip || "") : (state.own?.ip || "");
     const [fp, rtcRes] = await Promise.all([
       this.collect(),
-      this.quickWebRtc(r?.ip || ""),
+      this.quickWebRtc(webrtcCompareIp),
     ]);
 
     const rtcText = rtcRes.type === "leak"
@@ -1979,13 +1981,13 @@ const fpEngine = {
     if (fp.webdriver) warnings.push("webdriver");
     if (fp.headless.length && !fp.webdriver) warnings.push(fp.headless[0]);
     if (rtcRes.leak) warnings.push("WebRTC leak");
-    if (!tzOk) warnings.push("timezone mismatch");
-    if (!langOk) warnings.push("language mismatch");
+    if (isOwnReport && !tzOk) warnings.push("timezone mismatch");
+    if (isOwnReport && !langOk) warnings.push("language mismatch");
 
     const rows = [
       [t("hb.tz"), ipTz || "—", fp.tz, tzOk ? ["green", t("hb.match")] : ["amber", t("hb.mismatch")]],
       [t("hb.lang"), ipCC || "—", fp.langs[0] || "—", langOk ? ["green", t("hb.match")] : ["amber", t("hb.mismatch")]],
-      ["WebRTC", r?.ip || "—", rtcRes.leak ? t("hb.leaked") : t("hb.safe"), rtcRes.leak ? ["red", t("hb.leaked")] : ["green", t("hb.safe")]],
+      ["WebRTC", webrtcCompareIp || r?.ip || "—", rtcRes.leak ? t("hb.leaked") : t("hb.safe"), rtcRes.leak ? ["red", t("hb.leaked")] : ["green", t("hb.safe")]],
       [t("hb.auto"), r?.signals?.find((s) => s.key === "abuse")?.detected ? t("hb.risk") : t("hb.none"), fp.headless.length ? fp.headless[0] : t("hb.normal"), fp.headless.length ? ["red", t("hb.abnormal")] : ["green", t("hb.human")]],
     ];
     $("hb-table-body").innerHTML = rows.map(([k, a, b, [cls, st]]) =>
