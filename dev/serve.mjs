@@ -44,6 +44,7 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".xml": "application/xml; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
+  ".bin": "application/octet-stream",
   ".woff2": "font/woff2",
 };
 
@@ -55,6 +56,27 @@ function readReqBody(req) {
     req.on("error", reject);
   });
 }
+
+const localEnv = {
+  ...process.env,
+  ASSETS: {
+    async fetch(input) {
+      const targetUrl = typeof input === "string" ? input : input.url;
+      const pathname = decodeURIComponent(new URL(targetUrl).pathname).replace(/^([/\\])+/, "");
+      const file = join(root, normalize(pathname));
+      if (!file.startsWith(root)) return new Response("forbidden", { status: 403 });
+      try {
+        const body = await readFile(file);
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": MIME[extname(file).toLowerCase()] || "application/octet-stream" },
+        });
+      } catch {
+        return new Response("not found", { status: 404 });
+      }
+    },
+  },
+};
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -68,7 +90,7 @@ const server = http.createServer(async (req, res) => {
       const hasBody = method !== "GET" && method !== "HEAD";
       const body = hasBody ? await readReqBody(req) : undefined;
       const request = new Request(url.toString(), { method, headers, body });
-      const response = await handler(request, process.env);
+      const response = await handler(request, localEnv);
       const outHeaders = Object.fromEntries(response.headers);
       res.writeHead(response.status, outHeaders);
       res.end(await response.text());

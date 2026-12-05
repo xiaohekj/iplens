@@ -1,3 +1,13 @@
+import { lookupOpenAsn, type OpenAsnHit } from "./openasn.ts";
+import {
+  getD1,
+  isProviderBlocked,
+  markProviderBlocked,
+  readD1Cache,
+  writeD1Cache,
+  type D1DatabaseLike,
+} from "./d1-cache.ts";
+
 type Lang = "en" | "zh-CN" | "zh-TW" | "ja";
 
 type Signal = {
@@ -135,12 +145,17 @@ type Report = {
 
 const CACHE_TTL = 15 * 60 * 1000;
 const CACHE_TTL_SEC = 15 * 60;
+const REPORT_D1_TTL_SEC = 60 * 60;
+const NET_D1_TTL_SEC = 7 * 24 * 60 * 60;
+const RISK_D1_TTL_SEC = 24 * 60 * 60;
+const ASN_D1_TTL_SEC = 6 * 60 * 60;
 const CACHE_MAX = 800;
 const cache = new Map<string, { at: number; report: Report }>();
 
 const RADAR_TTL = 6 * 60 * 60 * 1000;
 const radarCache = new Map<number, { at: number; data: { human: number; bot: number } | null }>();
 const radarEntityCache = new Map<number, { at: number; data: RadarAsnEntity | null }>();
+const peeringDbCache = new Map<number, { at: number; data: any | null }>();
 
 const AI_CACHE_TTL = 12 * 60 * 60 * 1000;
 const aiCache = new Map<string, { at: number; data: Record<string, unknown> }>();
@@ -295,6 +310,30 @@ function getEnvAny(env: Record<string, unknown> | undefined, keys: string[]): st
     if (v) return v;
   }
   return "";
+}
+
+function getEnvKeyPool(env: Record<string, unknown> | undefined, keys: string[]): string[] {
+  const seen = new Set<string>();
+  for (const k of keys) {
+    const raw = getEnv(env, k);
+    if (!raw) continue;
+    for (const part of raw.split(/[\s,;]+/)) {
+      const cleaned = part.trim();
+      if (cleaned) seen.add(cleaned);
+    }
+  }
+  return Array.from(seen);
+}
+
+function pickPoolKey(pool: string[], seedStr: string): { key: string; slotId: string } {
+  if (!pool.length) return { key: "", slotId: "anon" };
+  let h = 2166136261;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const idx = (h >>> 0) % pool.length;
+  return { key: pool[idx], slotId: `k${idx}` };
 }
 
 function json(data: unknown, status = 200): Response {
@@ -815,7 +854,8 @@ function buildReport(
   const {
     ipapi, ipquery, ipapiCom, ipwho, geojs, freeip,
     ipinfo, ip2loc, ipsb, ipguide, ipapico,
-    proxycheck, onionoo, sfs,
+    iplocate, peeringDb, openAsn,
+    proxycheck, onionoo, sfs, getIpIntel, scamalytics,
     rdap, rirCountry, ripeRir, ripeGeo, ripeHist, shodan, radar, radarEntity, abuseDb, freeThreat,
   } = d;
   const version: 4 | 6 = IPV4_RE.test(ip) ? 4 : 6;
@@ -843,6 +883,7 @@ function buildReport(
     "is_proxy" in ipapi || "is_vpn" in ipapi || "is_tor" in ipapi ||
     "is_datacenter" in ipapi || "is_mobile" in ipapi || "is_abuser" in ipapi
   ));
+  const iplocateOk = !!(iplocate && iplocate.ip && !iplocate.error && !iplocate.message);
   const ipqueryOk = !!(ipquery && ipquery.ip && ipquery.location);
   const ipapiComOk = !!(ipapiCom && ipapiCom.status === "success");
   const ipwhoOk = !!(ipwho && ipwho.success === true);
@@ -854,6 +895,7 @@ function buildReport(
   const ipguideOk = !!(ipguide && ipguide.location && (ipguide.location.country || ipguide.network?.autonomous_system?.country));
   const ipapicoOk = !!(ipapico && ipapico.country_code && !ipapico.error);
   const maxmindLoc = ripeGeo?.data?.located_resources?.[0]?.locations?.[0] || null;
+  const openAsnHit: OpenAsnHit | null = openAsn || null;
 
   const pcData = proxycheck?.status === "ok" && proxycheck?.[ip] && typeof proxycheck[ip] === "object"
     ? proxycheck[ip]
@@ -866,7 +908,9 @@ function buildReport(
   const abuseData = abuseDb?.data && typeof abuseDb.data === "object" ? abuseDb.data : null;
 
   const activeSources: string[] = [];
+  if (openAsnHit) activeSources.push("OpenASN");
   if (maxmindLoc) activeSources.push("MaxMind");
+  if (iplocateOk) activeSources.push("IPLocate.io");
   if (ipapiOk) activeSources.push("ipapi.is");
   if (ip2locOk) activeSources.push("IP2Location.io");
   if (ipinfoOk) activeSources.push("IPInfo.io");
@@ -878,7 +922,10 @@ function buildReport(
   if (geojsOk) activeSources.push("GeoJS");
   if (freeipOk) activeSources.push("FreeIPAPI");
   if (ipapicoOk) activeSources.push("ipapi.co");
+  if (peeringDb?.info_type) activeSources.push("PeeringDB");
   if (pcData) activeSources.push("proxycheck.io");
+  if (scamalytics && Number.isFinite(Number(scamalytics.score))) activeSources.push("Scamalytics");
+  if (getIpIntel && getIpIntel.status === "success") activeSources.push("GetIPIntel");
   if (onionooOk) activeSources.push("Tor Onionoo");
   if (sfsOk) activeSources.push("StopForumSpam");
   if (radar) activeSources.push("Cloudflare Radar");
@@ -1042,6 +1089,17 @@ function buildReport(
         timezone: "",
         localtime: "",
       } : null,
+      iplocateOk ? {
+        cc: String(iplocate.country_code || "").toUpperCase(),
+        country: iplocate.country || "",
+        region: iplocate.subdivision || "",
+        city: iplocate.city || "",
+        zip: iplocate.postal_code ? String(iplocate.postal_code) : "",
+        lat: parseNum(iplocate.latitude),
+        lon: parseNum(iplocate.longitude),
+        timezone: iplocate.time_zone || "",
+        localtime: "",
+      } : null,
       ipqueryOk && ipquery.location ? {
         cc: String(ipquery.location.country_code || "").toUpperCase(),
         country: ipquery.location.country || "",
@@ -1164,6 +1222,8 @@ function buildReport(
   const ipapiAsnOrg = typeof ipapi?.asn === "string" ? ipapi.asn.replace(/^AS\d+\s*/i, "").trim() : (ipapi?.asn?.org || "");
   const asnNum =
     asnNumber(typeof ipapi?.asn === "string" ? ipapi.asn : ipapi?.asn?.asn) ||
+    asnNumber(iplocate?.asn?.asn) ||
+    openAsnHit?.asn ||
     asnNumber(ipquery?.isp?.asn) ||
     asnNumber(ipapiCom?.as) ||
     asnNumber(ipwho?.connection?.asn) ||
@@ -1174,6 +1234,7 @@ function buildReport(
   const asnStr = asnNum ? `AS${asnNum}` : "";
   const orgStr =
     ipapiAsnOrg ||
+    iplocate?.asn?.name ||
     ipapiCompanyStr ||
     radarEntity?.orgName ||
     ipquery?.isp?.org ||
@@ -1187,6 +1248,7 @@ function buildReport(
     "";
   const ispStr =
     ipapiCompanyStr ||
+    iplocate?.company?.name ||
     ipquery?.isp?.isp ||
     ipapiCom?.isp ||
     ipwho?.connection?.isp ||
@@ -1200,6 +1262,7 @@ function buildReport(
   const route =
     ipapi?.asn?.route ||
     ipapi?.company?.network ||
+    iplocate?.asn?.route ||
     ipguide?.network?.cidr ||
     pcData?.range ||
     rdapInfo.cidr ||
@@ -1210,18 +1273,30 @@ function buildReport(
   const registryHistory = extractRirHistory(ripeRir, registeredCC, rdapInfo, route);
   const bgpHistory = extractBgpHistory(ripeHist);
 
-  const asnType = String(ipapi?.asn?.type || "").toLowerCase();
-  const compType = String(ipapi?.company?.type || "").toLowerCase();
+  const abuseUsage = String(abuseData?.usageType || "").toLowerCase();
+  const abuseNormType =
+    (abuseUsage.includes("fixed line isp") || abuseUsage === "isp" || abuseUsage.includes("isp/")) ? "isp" :
+    (abuseUsage.includes("data center") || abuseUsage.includes("web hosting") || abuseUsage.includes("transit")) ? "hosting" :
+    abuseUsage.includes("university") || abuseUsage.includes("college") || abuseUsage.includes("school") ? "education" :
+    abuseUsage.includes("government") ? "government" :
+    abuseUsage.includes("commercial") ? "business" : "";
+
+  const iplocateAsnType = String(iplocate?.asn?.type || "").toLowerCase();
+  const iplocateCompType = String(iplocate?.company?.type || "").toLowerCase();
+  const openAsnType = openAsnHit?.category || "";
+  const openAsnCompType = openAsnHit?.inDc ? "hosting" : openAsnType;
+  const asnType = String(ipapi?.asn?.type || "").toLowerCase() || iplocateAsnType || openAsnType;
+  const compType = String(ipapi?.company?.type || "").toLowerCase() || iplocateCompType || abuseNormType || openAsnCompType;
 
   const company: Report["company"] = {
-    name: ipapiCompanyStr || radarEntity?.orgName || rdapInfo.orgName || orgStr || "—",
+    name: ipapiCompanyStr || iplocate?.company?.name || radarEntity?.orgName || rdapInfo.orgName || orgStr || "—",
     type: compType || asnType || "",
     typeLabel: companyTypeLabel(compType || asnType),
-    domain: ipapi?.company?.domain || ipapi?.asn?.domain || ipwho?.connection?.domain || abuseData?.domain || radarEntity?.website || "",
-    netName: rdapInfo.netName || "",
-    abuseEmail: ipapi?.abuse?.email || rdapInfo.abuseEmail || "",
+    domain: ipapi?.company?.domain || iplocate?.company?.domain || ipapi?.asn?.domain || iplocate?.asn?.domain || ipwho?.connection?.domain || abuseData?.domain || radarEntity?.website || "",
+    netName: rdapInfo.netName || iplocate?.asn?.netname || "",
+    abuseEmail: ipapi?.abuse?.email || iplocate?.abuse?.email || rdapInfo.abuseEmail || "",
     abuserScore: String(ipapi?.company?.abuser_score || ipapi?.asn?.abuser_score || ""),
-    rir: registryHistory[0]?.rir || rdapInfo.rir || radarEntity?.rir || ipguide?.network?.autonomous_system?.rir || "",
+    rir: registryHistory[0]?.rir || iplocate?.asn?.rir || rdapInfo.rir || radarEntity?.rir || ipguide?.network?.autonomous_system?.rir || "",
   };
 
   const shodanTagsLower = exposure.tags.map((t) => t.toLowerCase());
@@ -1254,16 +1329,27 @@ function buildReport(
   const sfsFreq = Number(sfs?.ip?.frequency) || 0;
   const sfsConf = Number(sfs?.ip?.confidence) || 0;
 
-  const abuseUsage = String(abuseData?.usageType || "").toLowerCase();
   const abuseDc = abuseUsage.includes("data center") || abuseUsage.includes("web hosting") || abuseUsage.includes("transit");
   const abuseProxy = abuseUsage.includes("public proxy") || abuseUsage.includes("web proxy");
+  const abuseIsp = abuseUsage.includes("fixed line isp") || abuseUsage === "isp" || abuseUsage.includes("isp/");
+  const iplocatePrivacy = iplocate?.privacy && typeof iplocate.privacy === "object" ? iplocate.privacy : null;
+  const peeringTypes: string[] = Array.isArray(peeringDb?.info_types)
+    ? peeringDb.info_types.map((t: unknown) => String(t).toLowerCase())
+    : peeringDb?.info_type
+      ? [String(peeringDb.info_type).toLowerCase()]
+      : [];
+  const peeringIsp = peeringTypes.some((t) => t.includes("cable/dsl/isp"));
 
   const combinedText = `${orgStr} ${ispStr} ${company.name} ${company.domain} ${company.netName} ${ipapiCom?.asname || ""}`;
   const hostText = `${rdns} ${Array.isArray(shodan?.hostnames) ? shodan.hostnames.join(" ") : ""}`;
   const vpnByRdns = hostText.trim() ? containsAny(hostText, VPN_RDNS_WORDS) : false;
 
   const dcHits: string[] = [];
-  if (ipapi?.is_datacenter === true || compType === "hosting" || asnType === "hosting") dcHits.push("ipapi.is");
+  if (ipapi?.is_datacenter === true || ipapi?.company?.type === "hosting" || ipapi?.asn?.type === "hosting") dcHits.push("ipapi.is");
+  if (iplocatePrivacy?.is_hosting === true || iplocateCompType === "hosting" || iplocateAsnType === "hosting") dcHits.push("IPLocate");
+  if (openAsnHit && (openAsnHit.inDc || openAsnHit.hostingExtra || (openAsnHit.category === "hosting" && !openAsnHit.cdn))) {
+    dcHits.push(openAsnHit.inDc ? "OpenASN/X4BNet" : "OpenASN");
+  }
   if (ipquery?.risk?.is_datacenter === true) dcHits.push("ipquery.io");
   if (ipapiComOk && ipapiCom.hosting === true) dcHits.push("ip-api.com");
   if (shodanHasCloud) dcHits.push("Shodan");
@@ -1273,13 +1359,19 @@ function buildReport(
   if (dcByKeyword && !dcHits.includes("ASN/rDNS")) dcHits.push("ASN/rDNS");
   const isDc = dcByApi || dcByKeyword;
 
+  const giiProb = getIpIntel?.status === "success" ? Math.max(0, Math.min(1, parseFloat(String(getIpIntel.result)) || 0)) : null;
+  const scamScoreRaw = scamalytics && Number.isFinite(Number(scamalytics.score)) ? Math.max(0, Math.min(100, Number(scamalytics.score))) : null;
+
   const proxyHits: string[] = [];
   if (ipapi?.is_proxy === true) proxyHits.push("ipapi.is");
+  if (iplocatePrivacy?.is_proxy === true) proxyHits.push("IPLocate");
   if (ipquery?.risk?.is_proxy === true) proxyHits.push("ipquery.io");
   if (ipapiComOk && ipapiCom.proxy === true) proxyHits.push("ip-api.com");
   if (ip2locOk && ip2loc.is_proxy === true) proxyHits.push("IP2Location");
   if (freeipOk && freeip.isProxy === true) proxyHits.push("FreeIPAPI");
-  if (pcIsProxy) proxyHits.push(`proxycheck (${pcData.type || "Proxy"})`);
+  const pcOperator = typeof pcData?.operator?.name === "string" ? pcData.operator.name.trim() : "";
+  const pcProxyLabel = pcOperator ? `${pcOperator} / ${pcData?.type || "Proxy"}` : (pcData?.type || "Proxy");
+  if (pcIsProxy) proxyHits.push(`proxycheck (${pcProxyLabel})`);
   if (shodanHasProxy || shodanProxyPort) proxyHits.push(shodanProxyPort ? "Shodan (Proxy Port)" : "Shodan");
   if (abuseProxy) proxyHits.push("AbuseIPDB");
   const isProxy = proxyHits.length > 0;
@@ -1287,6 +1379,8 @@ function buildReport(
   const vpnHits: string[] = [];
   if (pcIsVpn) vpnHits.push("proxycheck.io (VPN)");
   if (ipapi?.is_vpn === true) vpnHits.push("ipapi.is");
+  if (iplocatePrivacy?.is_vpn === true) vpnHits.push("IPLocate");
+  if (openAsnHit && (openAsnHit.inVpn || openAsnHit.vpnProvider)) vpnHits.push("OpenASN/X4BNet");
   if (ipquery?.risk?.is_vpn === true) vpnHits.push("ipquery.io");
   if (shodanHasVpn || shodanVpnPort) vpnHits.push(shodanVpnPort ? "Shodan (VPN Port)" : "Shodan");
   if (vpnByRdns) vpnHits.push("rDNS");
@@ -1296,6 +1390,7 @@ function buildReport(
   if (onionooTor) torHits.push("Tor Onionoo");
   if (pcIsTor) torHits.push("proxycheck.io");
   if (ipapi?.is_tor === true) torHits.push("ipapi.is");
+  if (iplocatePrivacy?.is_tor === true) torHits.push("IPLocate");
   if (ipquery?.risk?.is_tor === true) torHits.push("ipquery.io");
   if (shodanHasTor) torHits.push("Shodan");
   if (abuseData?.isTor === true) torHits.push("AbuseIPDB");
@@ -1303,6 +1398,7 @@ function buildReport(
 
   const mobileHits: string[] = [];
   if (ipapi?.is_mobile === true) mobileHits.push("ipapi.is");
+  if (openAsnHit?.mobileCarrier) mobileHits.push("OpenASN");
   if (ipquery?.risk?.is_mobile === true) mobileHits.push("ipquery.io");
   if (ipapiComOk && ipapiCom.mobile === true) mobileHits.push("ip-api.com");
   if (abuseUsage.includes("mobile")) mobileHits.push("AbuseIPDB");
@@ -1312,6 +1408,7 @@ function buildReport(
 
   const ipqThreat = Number(ipquery?.risk?.assessment?.threat_score) || 0;
   const ipqRisk = Number(ipquery?.risk?.risk_score) || 0;
+  const pcRisk = pcData && Number.isFinite(Number(pcData.risk)) ? Math.max(0, Math.min(100, Number(pcData.risk))) : null;
   const abuseDbConf = Number(abuseData?.abuseConfidenceScore) || 0;
   const abuseDbFromBlacklist = !!(abuseData && abuseData.fromBlacklist);
   const abuseDbReportsRaw = abuseData && typeof abuseData.totalReports === "number" ? abuseData.totalReports : null;
@@ -1333,8 +1430,11 @@ function buildReport(
   if (inSpamhausDrop) abuseHits.push("Spamhaus DROP");
   if (sfsHit) abuseHits.push(`StopForumSpam (${sfsFreq})`);
   if (ipapi?.is_abuser === true || abuserRatio >= 0.05) abuseHits.push("ipapi.is");
+  if (iplocatePrivacy?.is_abuser === true) abuseHits.push("IPLocate");
   if (ipqThreat > 0 || ipqRisk >= 50) abuseHits.push("ipquery.io");
   if (pcIsCompromised) abuseHits.push("proxycheck (Compromised)");
+  if (scamScoreRaw !== null && scamScoreRaw >= 50) abuseHits.push(`Scamalytics (${scamScoreRaw})`);
+  if (giiProb !== null && giiProb >= 0.85 && !isMobile) abuseHits.push(`GetIPIntel (${Math.round(giiProb * 100)}%)`);
   if (shodanCompromised) abuseHits.push("Shodan (malware/botnet)");
   if (isCrawler) abuseHits.push("Crawler");
   const isAbuser = abuseHits.length > 0;
@@ -1342,16 +1442,36 @@ function buildReport(
   const isKnownResAsn = RESIDENTIAL_ASNS.has(asnNum);
   const hasResWords = containsAny(combinedText, RESIDENTIAL_WORDS);
   const resByRdns = !!(rdns && RDNS_RES_RE.test(rdns) && !containsAny(rdns, RDNS_DC_WORDS));
-  const hasResEvidence = compType === "isp" || asnType === "isp" || isKnownResAsn || hasResWords || resByRdns;
+  const openAsnIsp = openAsnHit?.category === "isp" && !openAsnHit.inDc && !openAsnHit.inVpn && !openAsnHit.hostingExtra;
+  const ispSourceCount = [
+    ipapi?.company?.type === "isp" || ipapi?.asn?.type === "isp",
+    iplocateCompType === "isp" || iplocateAsnType === "isp",
+    openAsnIsp,
+    abuseIsp,
+    peeringIsp,
+  ].filter(Boolean).length;
+  const hasResEvidence = ispSourceCount > 0 || isKnownResAsn || hasResWords || resByRdns;
   const hasExplicitBiz =
-    containsAny(combinedText, BUSINESS_WORDS) ||
-    BUSINESS_DOMAIN_RE.test(`${combinedText} ${hostText}`) ||
+    openAsnHit?.category === "business" ||
+    openAsnHit?.category === "education" ||
+    openAsnHit?.category === "government" ||
+    openAsnHit?.enterpriseGw === true ||
     compType === "business" ||
     compType === "education" ||
-    compType === "government";
+    compType === "government" ||
+    containsAny(combinedText, BUSINESS_WORDS) ||
+    BUSINESS_DOMAIN_RE.test(`${combinedText} ${hostText}`);
+  const strongInstitutionalBiz =
+    openAsnHit?.category === "education" ||
+    openAsnHit?.category === "government" ||
+    compType === "education" ||
+    compType === "government" ||
+    BUSINESS_DOMAIN_RE.test(`${combinedText} ${hostText}`);
 
   const proxyChecked = [
     pcData ? "proxycheck.io" : "",
+    iplocateOk ? "IPLocate" : "",
+    scamScoreRaw !== null ? "Scamalytics" : "",
     ip2locOk && "is_proxy" in ip2loc ? "IP2Location" : "",
     ipqueryOk && ipquery.risk ? "ipquery.io" : "",
     ipapiComOk ? "ip-api.com" : "",
@@ -1372,22 +1492,26 @@ function buildReport(
   const hasStrongProxy = proxyHits.length >= 2 || (proxyHits.length === 1 && !isSingleHeuristicProxy);
   const strongProxyOrAnon = isTor || vpnHits.length > 0 || hasStrongProxy;
   const strongResEvidence =
-    (compType === "isp" && asnType === "isp") ||
+    ispSourceCount >= 2 ||
+    (ispSourceCount >= 1 && (isKnownResAsn || resByRdns || openAsnIsp || iplocateCompType === "isp" || ipapi?.company?.type === "isp")) ||
     isKnownResAsn ||
-    resByRdns ||
-    (compType === "isp" && !asnType) ||
-    (!compType && asnType === "isp");
+    resByRdns;
   // Protect strong consumer ISP / broadband rDNS lines from a single noisy DC flag unless corroborated or explicit hosting keyword exists.
   const effectiveDc =
     dcByKeyword ||
-    compType === "hosting" ||
-    asnType === "hosting" ||
+    ipapi?.company?.type === "hosting" ||
+    ipapi?.asn?.type === "hosting" ||
+    iplocateCompType === "hosting" ||
+    iplocateAsnType === "hosting" ||
+    (openAsnHit?.category === "hosting" && !openAsnHit?.cdn) ||
+    openAsnHit?.inDc === true ||
+    openAsnHit?.hostingExtra === true ||
     (isDc && (!hasResEvidence || dcHits.length >= 2 || (ipapi?.is_datacenter === true && !resByRdns)));
   const isDualRoleIsp =
     effectiveDc &&
     !dcByKeyword &&
     !resByRdns &&
-    (asnType === "isp" || compType === "isp" || (isKnownResAsn && dcHits.length >= 2));
+    (ispSourceCount >= 1 || (isKnownResAsn && dcHits.length >= 2));
 
   let type: Report["type"];
   if (isMobile && !effectiveDc) {
@@ -1396,7 +1520,7 @@ function buildReport(
     type = { code: "dual_isp", label: "双 ISP 托管", residential: false, confidence: "high", reason: "ISP 段但命中机房/托管特征" };
   } else if (effectiveDc) {
     type = { code: "datacenter", label: "机房 IP", residential: false, confidence: dcByApi ? "high" : "medium", reason: dcByApi ? "命中数据中心/云主机库" : "组织或 rDNS 命中机房特征" };
-  } else if (hasExplicitBiz && !resByRdns) {
+  } else if ((hasExplicitBiz && !resByRdns && !strongResEvidence) || (strongInstitutionalBiz && !resByRdns)) {
     type = { code: "business", label: "商业宽带", residential: false, confidence: "medium", reason: "企业/高校/政企专线" };
   } else if (hasResEvidence) {
     const anonSuffix = strongProxyOrAnon ? "（检测到代理/VPN 特征）" : "";
@@ -1418,7 +1542,7 @@ function buildReport(
   } else if (hasExplicitBiz) {
     type = { code: "business", label: "商业宽带", residential: false, confidence: "medium", reason: "企业/高校/政企专线" };
   } else {
-    type = { code: "unknown", label: "商业/未分类", residential: false, confidence: "low", reason: "缺乏家宽证据，审慎归类" };
+    type = { code: "unknown", label: "未分类", residential: false, confidence: "low", reason: "暂无足够运营商类型证据" };
   }
 
   let inferredOrgType = "";
@@ -1457,105 +1581,247 @@ function buildReport(
     humanRatio = { human: h, bot: 100 - h, source: "estimated" };
   }
 
-  const breakdown: ScoreBreakdownItem[] = [];
-  const addScore = (
-    key: string,
-    label: string,
-    delta: number,
-    reason: string,
-    meta?: Record<string, string | number>,
-  ) => {
-    if (delta > 0) breakdown.push({ key, label, delta, reason, ...(meta ? { meta } : {}) });
+  // Multi-engine native risk score fusion + deterministic evidence modifiers (replaces arbitrary baseline points).
+  type EngineReading = {
+    key: string;
+    label: string;
+    score: number;
+    weight: number;
+    reason: string;
+    meta?: Record<string, string | number>;
   };
 
-  if (type.code === "residential") {
-    addScore("baseline_residential", "网络基线", type.confidence === "high" ? 5 : 9, isNative === false ? "非原生住宅宽带基线" : "原生住宅宽带基线");
-  } else if (type.code === "mobile") addScore("baseline_mobile", "网络基线", 14, "移动蜂窝 CGNAT 共享出口");
-  else if (type.code === "business") addScore("baseline_business", "网络基线", 18, "企业/机构商用网络");
-  else if (type.code === "dual_isp") addScore("baseline_dual_isp", "网络基线", 25, "双 ISP / 广播托管段");
-  else if (type.code === "datacenter") addScore("baseline_datacenter", "网络基线", 32, "数据中心 / 云主机网络");
-  else addScore("baseline_unknown", "网络基线", 22, "归属证据不足审慎基线");
+  const engines: EngineReading[] = [];
+  if (scamScoreRaw !== null) {
+    engines.push({
+      key: "engine_scamalytics",
+      label: "Scamalytics 引擎",
+      score: scamScoreRaw,
+      weight: 3.0,
+      reason: `Scamalytics 原生欺诈分 ${scamScoreRaw}/100`,
+      meta: { score: scamScoreRaw },
+    });
+  }
+  if (pcRisk !== null) {
+    const kindStr = pcOperator ? `${pcOperator} · ${pcData?.type || "clean"}` : (pcData?.type ? String(pcData.type) : "clean");
+    engines.push({
+      key: "engine_proxycheck",
+      label: "proxycheck.io 引擎",
+      score: pcRisk,
+      weight: 2.8,
+      reason: `proxycheck 原生风险分 ${pcRisk}/100${kindStr !== "clean" ? ` (${kindStr})` : ""}`,
+      meta: { score: pcRisk, kind: kindStr },
+    });
+  }
+  if (abuseData) {
+    const abuseScoreVal = abuseDbConf > 0
+      ? abuseDbConf
+      : (abuseDbReports > 0 ? Math.min(12, abuseDbReports * 2) : 0);
+    engines.push({
+      key: "engine_abusedb",
+      label: "AbuseIPDB 引擎",
+      score: abuseScoreVal,
+      weight: 2.2,
+      reason: abuseDbReportsRaw !== null
+        ? `AbuseIPDB 置信度 ${abuseDbConf}%（90天举报 ${abuseDbReports} 次）`
+        : `AbuseIPDB 黑名单置信度 ${abuseDbConf}%`,
+      meta: { score: abuseScoreVal, conf: abuseDbConf, reports: abuseDbReports },
+    });
+  }
+  if (ipapiHasRisk) {
+    const ipapiScoreVal = Math.max(
+      abuserRatio > 0 ? Math.min(100, Math.round(abuserRatio * 400)) : 0,
+      ipapi?.is_abuser ? 75 : 0,
+      ipapi?.is_tor ? 90 : 0,
+      ipapi?.is_proxy || ipapi?.is_vpn ? 60 : 0,
+    );
+    engines.push({
+      key: "engine_ipapi",
+      label: "ipapi.is 引擎",
+      score: ipapiScoreVal,
+      weight: 1.8,
+      reason: `ipapi.is 风险评分 ${ipapiScoreVal}/100`,
+      meta: { score: ipapiScoreVal },
+    });
+  }
+  if (giiProb !== null) {
+    const giiRawPct = Math.round(giiProb * 100);
+    const giiScoreVal = Math.round(giiProb * 78);
+    engines.push({
+      key: "engine_getipintel",
+      label: "GetIPIntel ML 引擎",
+      score: giiScoreVal,
+      weight: 1.5,
+      reason: `GetIPIntel 代理概率 ${giiRawPct}%`,
+      meta: { score: giiRawPct },
+    });
+  }
+  if (ipqueryOk && ipquery.risk) {
+    const ipqScoreVal = Math.min(100, Math.max(ipqRisk, ipqThreat));
+    engines.push({
+      key: "engine_ipquery",
+      label: "ipquery.io 引擎",
+      score: ipqScoreVal,
+      weight: 1.4,
+      reason: `ipquery 原生风险分 ${ipqScoreVal}/100`,
+      meta: { score: ipqScoreVal },
+    });
+  }
+  if (sfsOk) {
+    const sfsScoreVal = sfsHit ? Math.max(sfsConf, Math.min(90, 25 + sfsFreq * 3)) : 0;
+    engines.push({
+      key: "engine_sfs",
+      label: "StopForumSpam 引擎",
+      score: sfsScoreVal,
+      weight: 1.3,
+      reason: sfsHit ? `StopForumSpam 置信度 ${sfsScoreVal}%（${sfsFreq} 次）` : "StopForumSpam 无滥用记录 (0%)",
+      meta: { score: sfsScoreVal, freq: sfsFreq },
+    });
+  }
+
+  let engineFusion = 0;
+  const activeWeighted = engines.filter((e) => e.weight > 0);
+  if (activeWeighted.length > 0) {
+    const wSum = activeWeighted.reduce((s, e) => s + e.weight, 0);
+    const weightedAvg = activeWeighted.reduce((s, e) => s + e.score * e.weight, 0) / wSum;
+    const peakScore = Math.max(...activeWeighted.map((e) => e.score));
+    engineFusion = peakScore >= 35 ? Math.max(weightedAvg, peakScore * 0.82) : weightedAvg;
+  }
+
+  // Deterministic modifiers & hard evidence floors (zero arbitrary baseline penalty for clean/unknown).
+  const modifiers: ScoreBreakdownItem[] = [];
+  const addMod = (key: string, label: string, delta: number, reason: string, meta?: Record<string, string | number>) => {
+    if (delta > 0) modifiers.push({ key, label, delta, reason, ...(meta ? { meta } : {}) });
+  };
+
+  let hardFloor = 0;
+  if (type.code === "datacenter") {
+    hardFloor = Math.max(hardFloor, 28);
+    if (engineFusion < 28) addMod("baseline_datacenter", "机房基础设施基线", 28 - Math.round(engineFusion), "云主机/数据中心网络属性（WAF 重点核验段）");
+  } else if (type.code === "dual_isp") {
+    hardFloor = Math.max(hardFloor, 22);
+    if (engineFusion < 22) addMod("baseline_dual_isp", "双 ISP 混合特征", 22 - Math.round(engineFusion), "运营商段叠加托管或广播特征");
+  } else if (type.code === "mobile") {
+    addMod("baseline_mobile", "移动共享出口", 5, "蜂窝网络 CGNAT 多人共享出口");
+  } else if (type.code === "business") {
+    addMod("baseline_business", "商用机构网络", 4, "企业/高校商业专线网络");
+  } else if (type.code === "unknown") {
+    addMod("baseline_unknown", "未标注网络", 6, "暂缺明确运营商或机房归属记录");
+  }
 
   if (radar) {
     if (type.code === "residential") {
-      if (radar.bot >= 85) addScore("radar_bot", "ASN 机器流量", 8, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
-      else if (radar.bot >= 70) addScore("radar_bot", "ASN 机器流量", 4, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
-    } else if (radar.bot >= 20) {
-      const botDelta = Math.min(8, Math.max(1, Math.round((radar.bot - 15) * 0.1)));
-      addScore("radar_bot", "ASN 机器流量", botDelta, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
+      if (radar.bot >= 85) addMod("radar_bot", "ASN 机器流量", 6, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
+      else if (radar.bot >= 70) addMod("radar_bot", "ASN 机器流量", 3, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
+    } else if (radar.bot >= 30) {
+      const botDelta = Math.min(6, Math.max(1, Math.round((radar.bot - 25) * 0.08)));
+      addMod("radar_bot", "ASN 机器流量", botDelta, `Radar 实测该 ASN 机器流量占比 ${radar.bot}%`, { bot: radar.bot });
     }
   }
 
   const broadcastRegCC = prefixRegisteredCC || registeredCC;
   if (isNative === false) {
-    const broadcastDelta = (type.code === "residential" || type.code === "mobile") ? 14 : 9;
-    addScore("broadcast", "跨区广播", broadcastDelta, `注册国 ${broadcastRegCC} ≠ 定位国 ${loc.cc}`, { reg: broadcastRegCC, loc: loc.cc });
+    const broadcastDelta = (type.code === "residential" || type.code === "mobile") ? 10 : 8;
+    addMod("broadcast", "跨区广播", broadcastDelta, `注册国 ${broadcastRegCC} ≠ 定位国 ${loc.cc}`, { reg: broadcastRegCC, loc: loc.cc });
   }
-  if (isTor) addScore("tor", "Tor 节点", 45, "命中 Tor 匿名出口");
+
+  const ENGINE_ABUSE_PREFIXES = ["AbuseIPDB", "Crawler", "GetIPIntel", "Scamalytics", "ipquery.io", "ipapi.is"];
+  const directAbuseHits = abuseHits.filter((h) => !ENGINE_ABUSE_PREFIXES.some((p) => h.startsWith(p)));
+  const openThreatCount = [inSpamhausDrop, inIpsum, inBlocklistDe, sfsHit].filter(Boolean).length;
+
+  let floorReason = "";
+  if (isTor && hardFloor < 78) {
+    hardFloor = 78;
+    floorReason = "命中 Tor 匿名出口";
+  }
+  if (openThreatCount >= 2 && hardFloor < 72) {
+    hardFloor = 72;
+    floorReason = `多源开源威胁库命中（${openThreatCount} 项）`;
+  } else if (openThreatCount === 1 && hardFloor < 55) {
+    hardFloor = 55;
+    floorReason = inSpamhausDrop ? "命中 Spamhaus DROP" : inIpsum ? "命中 IPsum (≥3黑名单)" : inBlocklistDe ? "命中 Blocklist.de" : "命中恶意情报库";
+  }
+  if (isProxy && (proxyHits.length >= 2 || !isSingleHeuristicProxy)) {
+    const proxyFloor = proxyHits.length >= 2 ? 65 : 52;
+    if (hardFloor < proxyFloor) {
+      hardFloor = proxyFloor;
+      floorReason = proxyHits.length >= 2 ? "多源命中公开或住宅代理节点" : `检测到活跃代理特征 (${proxyHits[0]})`;
+    }
+  } else if (isSingleHeuristicProxy) {
+    addMod("proxy", "代理疑点", 6, "单一启发式来源存在代理疑点（其余引擎未命中）");
+  }
   if (isVpn) {
-    const vpnDelta = vpnHits.length >= 2 ? 20 : 9;
-    addScore("vpn", "VPN 出口", vpnDelta, vpnHits.length >= 2 ? "多源命中 VPN 出口节点" : "单一情报源标记 VPN 出口");
-  }
-  if (isProxy) {
-    const proxyDelta = proxyHits.length >= 2 ? 22 : isSingleHeuristicProxy ? 6 : 12;
-    const proxyReason = proxyHits.length >= 2
-      ? "多源命中公开代理或转发节点"
-      : isSingleHeuristicProxy
-        ? "单一来源存在代理疑点（多数源未命中）"
-        : "单一情报源标记代理节点";
-    addScore("proxy", "代理节点", proxyDelta, proxyReason);
+    const vpnFloor = vpnHits.length >= 2 ? 62 : 48;
+    if (hardFloor < vpnFloor) {
+      hardFloor = vpnFloor;
+      floorReason = vpnHits.length >= 2 ? "多源命中 VPN 出口" : `命中 VPN 网段/特征 (${vpnHits[0]})`;
+    }
   }
   if (effectiveDc && (isTor || proxyHits.length >= 2 || vpnHits.length >= 2 || (hasStrongProxy && vpnHits.length >= 1))) {
-    addScore("dc_proxy", "机房代理叠加", 7, "机房 + 多源代理/VPN 复合高危特征");
+    hardFloor = Math.max(hardFloor, 72);
+    addMod("dc_proxy", "机房代理叠加", 6, "机房网段叠加多源匿名代理特征");
   }
-
-  const directAbuseHits = abuseHits.filter((h) => !h.startsWith("AbuseIPDB") && h !== "Crawler");
-  const highSeverityDirect =
-    inSpamhausDrop ||
-    inIpsum ||
-    abuserRatio >= 0.1 ||
-    ipqThreat >= 60 ||
-    shodanCompromised ||
-    sfsConf >= 50;
-  if (abuseData && abuseDbConf > 0) {
-    const scaled = abuseDbConf >= 20
-      ? Math.min(38, Math.max(16, Math.round(10 + abuseDbConf * 0.3)))
-      : Math.max(5, Math.round(abuseDbConf * 0.6));
-    if (abuseDbFromBlacklist || abuseDbReportsRaw === null) {
-      addScore("abuseipdb_blacklist", "AbuseIPDB 黑名单", scaled, `命中 AbuseIPDB 高危恶意榜（置信度 ${abuseDbConf}%）`, { conf: abuseDbConf });
-    } else {
-      addScore("abuseipdb", "AbuseIPDB 举报", scaled, `近 90 天被举报 ${abuseDbReports} 次（置信度 ${abuseDbConf}%）`, { reports: abuseDbReports, conf: abuseDbConf });
-    }
-    if (directAbuseHits.length > 0) {
-      const extraAbuse = highSeverityDirect ? 12 : 8;
-      addScore("abuse_generic", "滥用与威胁", extraAbuse, "多源交叉命中滥用或威胁情报");
-    }
-  } else {
-    if (abuseData && abuseDbReportsRaw !== null && abuseDbReports > 0) {
-      const histDelta = abuseDbReports >= 5 ? 4 : 2;
-      addScore("abuse_history", "历史举报记录", histDelta, `AbuseIPDB 近 90 天存在 ${abuseDbReports} 次历史举报`, { reports: abuseDbReports });
-    }
-    if (directAbuseHits.length > 0) {
-      const abuseDelta = (directAbuseHits.length >= 2 && highSeverityDirect) ? 28 : highSeverityDirect ? 24 : 16;
-      addScore("abuse_generic", "滥用与威胁", abuseDelta, "命中滥用或威胁情报源");
-    }
+  if (directAbuseHits.length > 0 && openThreatCount === 0 && abuseDbConf < 20) {
+    addMod("abuse_generic", "滥用与威胁", 14, `命中威胁情报：${directAbuseHits.slice(0, 2).join("、")}`);
   }
-
-  if (isCrawler) addScore("crawler", "爬虫来源", 10, "命中商业/抓取爬虫库");
-  if (exposure.vulnsCount >= 3) addScore("vulns", "暴露面漏洞", 6, `Shodan 发现 ${exposure.vulnsCount} 个已知漏洞特征`, { count: exposure.vulnsCount });
+  if (isCrawler) addMod("crawler", "爬虫来源", 8, "命中商业/抓取爬虫库");
+  if (exposure.vulnsCount >= 3) addMod("vulns", "暴露面漏洞", 5, `Shodan 发现 ${exposure.vulnsCount} 个已知漏洞特征`, { count: exposure.vulnsCount });
 
   const HIGH_RISK_PORTS = new Set([22, 23, 1080, 1194, 1723, 2375, 3128, 3389, 5900, 8080, 8118, 9050, 51820]);
   const riskPorts = exposure.ports.filter((p) => HIGH_RISK_PORTS.has(p));
   if (type.code !== "residential" && riskPorts.length > 0) {
     const portDelta = riskPorts.length >= 3 ? 4 : 2;
-    addScore("open_ports", "管理/代理端口暴露", portDelta, `开放端口 ${riskPorts.slice(0, 4).join(", ")}`, { ports: riskPorts.slice(0, 4).join(", ") });
+    addMod("open_ports", "管理/代理端口暴露", portDelta, `开放端口 ${riskPorts.slice(0, 4).join(", ")}`, { ports: riskPorts.slice(0, 4).join(", ") });
   }
 
-  const fraud = Math.max(0, Math.min(100, Math.round(breakdown.reduce((s, x) => s + x.delta, 0))));
+  const engineRounded = Math.min(100, Math.round(engineFusion));
+  const modSum = modifiers.reduce((s, m) => s + m.delta, 0);
+  const preFloorTotal = Math.min(100, engineRounded + modSum);
+  const fraud = Math.max(0, Math.min(100, Math.max(preFloorTotal, hardFloor)));
   const trust = 100 - fraud;
+
+  const breakdown: ScoreBreakdownItem[] = [];
+  const positiveEngines = engines.filter((e) => e.score > 0);
+  if (engineRounded > 0 && positiveEngines.length > 0) {
+    const contribSum = positiveEngines.reduce((s, e) => s + e.score * e.weight, 0);
+    let assigned = 0;
+    for (let i = 0; i < positiveEngines.length; i++) {
+      const e = positiveEngines[i];
+      const share = i === positiveEngines.length - 1
+        ? Math.max(0, engineRounded - assigned)
+        : Math.round((engineRounded * e.score * e.weight) / contribSum);
+      assigned += share;
+      if (share > 0) {
+        breakdown.push({
+          key: e.key,
+          label: e.label,
+          delta: share,
+          reason: e.reason,
+          ...(e.meta ? { meta: e.meta } : {}),
+        });
+      }
+    }
+  }
+  for (const m of modifiers) {
+    const curSum = breakdown.reduce((s, x) => s + x.delta, 0);
+    const take = Math.min(m.delta, Math.max(0, fraud - curSum));
+    if (take > 0) breakdown.push({ ...m, delta: take });
+  }
+  const currentTotal = breakdown.reduce((s, x) => s + x.delta, 0);
+  if (fraud > currentTotal) {
+    breakdown.push({
+      key: isTor ? "tor" : isProxy ? "proxy" : isVpn ? "vpn" : "evidence_floor",
+      label: isTor ? "Tor 出口" : isProxy ? "代理风险下限" : isVpn ? "VPN 风险下限" : "硬证据风险修正",
+      delta: fraud - currentTotal,
+      reason: floorReason || "由已命中的匿名或基础设施硬证据校准下限",
+      meta: { floor: hardFloor },
+    });
+  }
 
   const vpnChecked = [
     pcData ? "proxycheck.io" : "",
+    iplocateOk ? "IPLocate" : "",
+    openAsnHit ? "OpenASN/X4BNet" : "",
     ipqueryOk && ipquery.risk ? "ipquery.io" : "",
     ipapiHasRisk ? "ipapi.is" : "",
     shodanOk ? "Shodan端口" : "",
@@ -1565,6 +1831,7 @@ function buildReport(
   const torChecked = [
     onionooOk ? "Tor Onionoo" : "",
     pcData ? "proxycheck.io" : "",
+    iplocateOk ? "IPLocate" : "",
     ipqueryOk && ipquery.risk ? "ipquery.io" : "",
     ipapiHasRisk ? "ipapi.is" : "",
     shodanOk ? "Shodan" : "",
@@ -1572,6 +1839,8 @@ function buildReport(
   ].filter(Boolean);
 
   const dcChecked = [
+    openAsnHit ? "OpenASN" : "",
+    iplocateOk ? "IPLocate" : "",
     ipqueryOk && ipquery.risk ? "ipquery.io" : "",
     ipapiComOk ? "ip-api.com" : "",
     ipapiHasRisk ? "ipapi.is" : "",
@@ -1580,6 +1849,7 @@ function buildReport(
   ].filter(Boolean);
 
   const mobileChecked = [
+    openAsnHit ? "OpenASN" : "",
     ipapiComOk ? "ip-api.com" : "",
     ipqueryOk && ipquery.risk ? "ipquery.io" : "",
     ipapiHasRisk ? "ipapi.is" : "",
@@ -1593,14 +1863,20 @@ function buildReport(
     shodanOk ? "Shodan" : "",
     ipqueryOk && ipquery.risk ? "ipquery.io" : "",
     pcData ? "proxycheck.io" : "",
+    iplocateOk ? "IPLocate" : "",
+    scamScoreRaw !== null ? "Scamalytics" : "",
+    giiProb !== null ? "GetIPIntel" : "",
     ipapiHasRisk ? "ipapi.is" : "",
   ].filter(Boolean);
 
   const abuseCleanParts: string[] = [];
+  if (pcRisk !== null) abuseCleanParts.push(`proxycheck ${pcRisk}`);
+  if (scamScoreRaw !== null) abuseCleanParts.push(`Scamalytics ${scamScoreRaw}`);
   if (abuseData && abuseDbReportsRaw !== null) abuseCleanParts.push(`AbuseIPDB ${abuseDbReports}次(${abuseDbConf}%)`);
   if (sfsOk) abuseCleanParts.push(`StopForumSpam ${sfsFreq}次`);
   if (shodanOk) abuseCleanParts.push(`Shodan ${exposure.vulnsCount}漏洞`);
   if (ipqueryOk && ipquery.risk) abuseCleanParts.push(`ipquery 风险 ${ipqRisk}`);
+  if (giiProb !== null) abuseCleanParts.push(`GetIPIntel ${Math.round(giiProb * 100)}%`);
   const abuseDetailStr = abuseHits.length
     ? abuseHits.join(" · ")
     : (abuseCleanParts.length ? abuseCleanParts.join(" · ") : "");
@@ -2054,8 +2330,9 @@ async function lookupAbuseIpDb(ip: string, abuseKey: string, skipCheck = false):
         },
       );
       if (res.status === 429) {
-        abuseCheckBlockedUntil = Date.now() + nextAbuseResetDelayMs(res.headers.get("retry-after"));
-        return null;
+        const delay = nextAbuseResetDelayMs(res.headers.get("retry-after"));
+        abuseCheckBlockedUntil = Date.now() + delay;
+        return { __rateLimited: true, delay };
       }
       if (!res.ok) return null;
       const body = await res.json();
@@ -2076,6 +2353,81 @@ async function lookupAbuseIpDb(ip: string, abuseKey: string, skipCheck = false):
 
   abuseInFlight.set(ip, job);
   return job;
+}
+
+async function fetchJsonStatus(
+  url: string,
+  timeoutMs: number,
+  headers?: Record<string, string>,
+): Promise<{ status: number; ok: boolean; retryAfter: string | null; data: any }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        accept: "application/json",
+        "user-agent": "IPSpot/1.0 (+https://ipspot.org)",
+        ...headers,
+      },
+    });
+    const retryAfter = res.headers.get("retry-after");
+    let data: any = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { status: res.status, ok: res.ok, retryAfter, data };
+  } catch {
+    return { status: 0, ok: false, retryAfter: null, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchPeeringDbAsn(asnNum: number, db: D1DatabaseLike | null): Promise<any | null> {
+  if (!asnNum) return null;
+  const hit = peeringDbCache.get(asnNum);
+  if (hit && Date.now() - hit.at < RADAR_TTL) return hit.data;
+
+  const asnKey = `asn:${asnNum}`;
+  const d1Hit = db ? await readD1Cache(db, asnKey) : null;
+  if (d1Hit?.net?.peeringDb !== undefined) {
+    setBoundedCache(peeringDbCache, 1500, asnNum, { at: Date.now(), data: d1Hit.net.peeringDb });
+    return d1Hit.net.peeringDb;
+  }
+
+  try {
+    const res = await fetchJson(`https://www.peeringdb.com/api/net?asn=${asnNum}`, 2600);
+    const net = Array.isArray(res?.data) && res.data[0] ? res.data[0] : null;
+    const compact = net
+      ? {
+          info_type: String(net.info_type || ""),
+          info_types: Array.isArray(net.info_types) ? net.info_types : [],
+        }
+      : null;
+    setBoundedCache(peeringDbCache, 1500, asnNum, { at: Date.now(), data: compact });
+    if (db && compact) {
+      await writeD1Cache(db, asnKey, { net: { value: { peeringDb: compact }, ttlSec: NET_D1_TTL_SEC } });
+    }
+    return compact;
+  } catch {
+    return null;
+  }
+}
+
+function buildScamalyticsUrl(ip: string, env?: Record<string, unknown>): string {
+  const tmpl = getEnvAny(env, ["SCAMALYTICS_URL"]);
+  if (tmpl) {
+    return tmpl.includes("{ip}") ? tmpl.replaceAll("{ip}", encodeURIComponent(ip)) : `${tmpl}${tmpl.includes("?") ? "&" : "?"}ip=${encodeURIComponent(ip)}`;
+  }
+  const key = getEnvAny(env, ["SCAMALYTICS_KEY"]);
+  const user = getEnvAny(env, ["SCAMALYTICS_USER"]);
+  if (key && user) {
+    return `https://api11.scamalytics.com/v3/${encodeURIComponent(user)}/?key=${encodeURIComponent(key)}&ip=${encodeURIComponent(ip)}`;
+  }
+  return "";
 }
 
 async function fetchRdapResilient(encodedIp: string): Promise<any> {
@@ -2104,22 +2456,49 @@ async function fetchFresh(
   ip: string,
   queriedDomain?: string,
   env?: Record<string, unknown>,
-  opts?: { skipAbuseCheck?: boolean },
+  opts?: { skipQuotaApis?: boolean; assetOrigin?: string; db?: D1DatabaseLike | null; d1Net?: Record<string, any> | null; d1Risk?: Record<string, any> | null },
 ): Promise<Report> {
   const startedAt = Date.now();
   const encoded = encodeURIComponent(ip);
-  const abuseKey = getEnvAny(env, ["ABUSEIPDB_KEY", "ABUSEIPDB_API_KEY", "ABUSE_KEY"]);
-  const ipapiKey = getEnvAny(env, ["IPAPI_IS_KEY"]);
+  const db = opts?.db ?? getD1(env);
+  const skipQuotaApis = !!opts?.skipQuotaApis;
+  const d1Net = opts?.d1Net || null;
+  const d1Risk = opts?.d1Risk || null;
+
+  const abusePool = getEnvKeyPool(env, ["ABUSEIPDB_KEY", "ABUSEIPDB_KEYS", "ABUSEIPDB_API_KEY", "ABUSE_KEY"]);
+  const ipapiPool = getEnvKeyPool(env, ["IPAPI_IS_KEY", "IPAPI_IS_KEYS"]);
+  const iplocatePool = getEnvKeyPool(env, ["IPLOCATE_KEY", "IPLOCATE_KEYS"]);
+  const pcPool = getEnvKeyPool(env, ["PROXYCHECK_KEY", "PROXYCHECK_KEYS"]);
   const ipinfoToken = getEnvAny(env, ["IPINFO_TOKEN"]);
   const ip2locKey = getEnvAny(env, ["IP2LOCATION_KEY"]);
-  const pcKey = getEnvAny(env, ["PROXYCHECK_KEY"]);
+  const giiContact = getEnvAny(env, ["GETIPINTEL_CONTACT"]) || "ipspot-intel@ipspot.org";
+  const scamUrl = buildScamalyticsUrl(ip, env);
 
-  // Edge-triggered early ASN resolution so Cloudflare Radar starts immediately instead of waiting for slow tails.
+  const abusePick = pickPoolKey(abusePool, ip);
+  const ipapiPick = pickPoolKey(ipapiPool, ip);
+  const iplocatePick = pickPoolKey(iplocatePool, ip);
+  const pcPick = pickPoolKey(pcPool, ip);
+
+  // Instant static OpenASN lookup (<0.1ms) guides quota-saving upstream dispatch cleanly.
+  const openAsn = await withSoftDeadline(lookupOpenAsn(ip, env, opts?.assetOrigin), 1200, null);
+  const needsNetEnrich =
+    !openAsn ||
+    !openAsn.category ||
+    openAsn.category === "business" ||
+    openAsn.enterpriseGw ||
+    openAsn.role === "major_transit" ||
+    openAsn.role === "tier1_transit";
+
+  // Edge-triggered early ASN resolution so Radar & PeeringDB start immediately.
   let earlyAsnResolved = false;
   let resolveEarlyAsn!: (asn: number) => void;
   const earlyAsnPromise = new Promise<number>((resolve) => {
     resolveEarlyAsn = resolve;
   });
+  if (openAsn?.asn) {
+    earlyAsnResolved = true;
+    resolveEarlyAsn(openAsn.asn);
+  }
   const watchAsn = <T>(p: Promise<T>, extract: (val: T) => number): Promise<T> =>
     p.then((val) => {
       if (!earlyAsnResolved) {
@@ -2132,63 +2511,203 @@ async function fetchFresh(
       return val;
     });
 
+  let freshIpapiRisk = false;
+  let freshIplocate = false;
+  let freshProxycheck = false;
+  let freshAbuseCheck = false;
+  let freshGetIpIntel = false;
+  let freshScam = false;
+
   const ipapiP = watchAsn(
-    fetchJson(`https://api.ipapi.is/?q=${encoded}${ipapiKey ? `&key=${encodeURIComponent(ipapiKey)}` : ""}`, 3400).catch(() => null),
+    (async () => {
+      if (d1Net?.ipapi) return d1Net.ipapi;
+      const allowKey =
+        !!ipapiPick.key &&
+        !skipQuotaApis &&
+        needsNetEnrich &&
+        !(await isProviderBlocked(db, `ipapi:${ipapiPick.slotId}`));
+      const url = `https://api.ipapi.is/?q=${encoded}${allowKey ? `&key=${encodeURIComponent(ipapiPick.key)}` : ""}`;
+      const res = await fetchJsonStatus(url, 3200);
+      if (allowKey && (res.status === 429 || res.data?.error === "Daily quota exceeded")) {
+        await markProviderBlocked(db, `ipapi:${ipapiPick.slotId}`, nextAbuseResetDelayMs(res.retryAfter));
+        return await fetchJson(`https://api.ipapi.is/?q=${encoded}`, 2400).catch(() => null);
+      }
+      if (res.ok && res.data?.ip && !res.data?.error) {
+        if ("is_proxy" in res.data || res.data?.company?.type || res.data?.asn?.type) freshIpapiRisk = true;
+        return res.data;
+      }
+      return null;
+    })(),
     (x) => asnNumber(typeof x?.asn === "string" ? x.asn : x?.asn?.asn),
   );
+
+  const iplocateP = watchAsn(
+    (async () => {
+      if (d1Net?.iplocate) return d1Net.iplocate;
+      if (skipQuotaApis) return null;
+      const hasKey = !!iplocatePick.key;
+      // Preserve sparse keyless IPLocate quota (50/day) strictly for IPs OpenASN could not classify.
+      if (!hasKey && openAsn?.category) return null;
+      if (hasKey && !needsNetEnrich && openAsn?.category === "hosting") return null;
+      const cooldownKey = `iplocate:${iplocatePick.slotId}`;
+      if (await isProviderBlocked(db, cooldownKey)) return null;
+      const url = `https://www.iplocate.io/api/lookup/${encoded}${hasKey ? `?apikey=${encodeURIComponent(iplocatePick.key)}` : ""}`;
+      const res = await fetchJsonStatus(url, 3200);
+      if (res.status === 429) {
+        await markProviderBlocked(db, cooldownKey, nextAbuseResetDelayMs(res.retryAfter));
+        return null;
+      }
+      if (res.ok && res.data?.ip && !res.data?.error) {
+        freshIplocate = true;
+        return res.data;
+      }
+      return null;
+    })(),
+    (x) => asnNumber(x?.asn?.asn),
+  );
+
   const ipqueryP = watchAsn(
-    fetchJson(`https://api.ipquery.io/${encoded}`, 3400).catch(() => null),
+    fetchJson(`https://api.ipquery.io/${encoded}`, 3200).catch(() => null),
     (x) => asnNumber(x?.isp?.asn),
   );
   const ipapiComP = watchAsn(
     fetchJson(
       `http://ip-api.com/json/${encoded}?fields=status,country,countryCode,regionName,city,lat,lon,timezone,zip,isp,org,as,asname,reverse,mobile,proxy,hosting`,
-      3200,
+      3000,
     ).catch(() => null),
     (x) => asnNumber(x?.as),
   );
   const ipwhoP = watchAsn(
-    fetchJson(`https://ipwho.is/${encoded}`, 3200).catch(() => null),
+    fetchJson(`https://ipwho.is/${encoded}`, 3000).catch(() => null),
     (x) => asnNumber(x?.connection?.asn),
   );
   const geojsP = watchAsn(
-    fetchJson(`https://get.geojs.io/v1/ip/geo/${encoded}.json`, 3000).catch(() => null),
+    fetchJson(`https://get.geojs.io/v1/ip/geo/${encoded}.json`, 2800).catch(() => null),
     (x) => asnNumber(x?.asn),
   );
-  const freeipP = fetchJson(`https://freeipapi.com/api/json/${encoded}`, 3000).catch(() => null);
-  const ipinfoP = fetchJson(`https://ipinfo.io/${encoded}/json${ipinfoToken ? `?token=${encodeURIComponent(ipinfoToken)}` : ""}`, 3200).catch(() => null);
+  const freeipP = fetchJson(`https://freeipapi.com/api/json/${encoded}`, 2800).catch(() => null);
+  const ipinfoP = fetchJson(`https://ipinfo.io/${encoded}/json${ipinfoToken ? `?token=${encodeURIComponent(ipinfoToken)}` : ""}`, 3000).catch(() => null);
   const ip2locP = watchAsn(
-    fetchJson(`https://api.ip2location.io/?ip=${encoded}${ip2locKey ? `&key=${encodeURIComponent(ip2locKey)}` : ""}`, 3400).catch(() => null),
+    fetchJson(`https://api.ip2location.io/?ip=${encoded}${ip2locKey ? `&key=${encodeURIComponent(ip2locKey)}` : ""}`, 3000).catch(() => null),
     (x) => asnNumber(x?.asn),
   );
   const ipsbP = watchAsn(
-    fetchJson(`https://api.ip.sb/geoip/${encoded}`, 3000).catch(() => null),
+    fetchJson(`https://api.ip.sb/geoip/${encoded}`, 2800).catch(() => null),
     (x) => asnNumber(x?.asn),
   );
   const ipguideP = watchAsn(
-    fetchJson(`https://ip.guide/${encoded}`, 3200).catch(() => null),
+    fetchJson(`https://ip.guide/${encoded}`, 3000).catch(() => null),
     (x) => asnNumber(x?.network?.autonomous_system?.asn),
   );
-  const ipapicoP = fetchJson(`https://ipapi.co/${encoded}/json/`, 3000).catch(() => null);
+  const ipapicoP = fetchJson(`https://ipapi.co/${encoded}/json/`, 2800).catch(() => null);
 
-  const proxycheckP = fetchJson(`https://proxycheck.io/v2/${encoded}?vpn=1&asn=1${pcKey ? `&key=${encodeURIComponent(pcKey)}` : ""}`, 3400).catch(() => null);
-  const onionooP = fetchJson(`https://onionoo.torproject.org/details?search=${encoded}&limit=1`, 3400).catch(() => null);
-  const sfsP = fetchJson(`https://api.stopforumspam.org/api?ip=${encoded}&json`, 3000).catch(() => null);
+  const proxycheckP = (async () => {
+    if (d1Risk?.proxycheck) return d1Risk.proxycheck;
+    if (skipQuotaApis) return null;
+    const cooldownKey = `proxycheck:${pcPick.slotId}`;
+    if (await isProviderBlocked(db, cooldownKey)) return null;
+    const url = `https://proxycheck.io/v2/${encoded}?vpn=1&asn=1&risk=1${pcPick.key ? `&key=${encodeURIComponent(pcPick.key)}` : ""}`;
+    const res = await fetchJsonStatus(url, 3200);
+    const st = String(res.data?.status || "").toLowerCase();
+    if (res.status === 429 || st === "denied" || st === "error") {
+      await markProviderBlocked(db, cooldownKey, nextAbuseResetDelayMs(res.retryAfter));
+      return null;
+    }
+    if (res.ok && res.data?.status === "ok" && res.data?.[ip]) {
+      freshProxycheck = true;
+      return res.data;
+    }
+    return null;
+  })();
+
+  const scamalyticsP = (async () => {
+    if (d1Risk?.scamalytics) return d1Risk.scamalytics;
+    if (skipQuotaApis || !scamUrl) return null;
+    if (await isProviderBlocked(db, "scamalytics")) return null;
+    const res = await fetchJsonStatus(scamUrl, 3000);
+    if (res.status === 429 || res.status === 402 || res.status === 403) {
+      await markProviderBlocked(db, "scamalytics", 12 * 60 * 60 * 1000);
+      return null;
+    }
+    if (res.ok && res.data && Number.isFinite(Number(res.data.score))) {
+      freshScam = true;
+      return { score: Number(res.data.score), risk: String(res.data.risk || "") };
+    }
+    return null;
+  })();
+
+  const getIpIntelP = (async () => {
+    if (d1Risk?.getIpIntel) return d1Risk.getIpIntel;
+    if (skipQuotaApis || !IPV4_RE.test(ip)) return null;
+    // Wait up to 2.5s for primary risk engines; only call GetIPIntel when proxycheck & Scamalytics did not respond.
+    const pcOrScam = await Promise.race([
+      Promise.all([proxycheckP, scamalyticsP]).then(
+        ([pc, sc]) => !!(pc && pc[ip]) || !!(sc && Number.isFinite(Number(sc.score))),
+      ),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 2500)),
+    ]);
+    if (pcOrScam) return null;
+    if (await isProviderBlocked(db, "getipintel")) return null;
+    const res = await fetchJsonStatus(
+      `https://check.getipintel.net/check.php?ip=${encoded}&contact=${encodeURIComponent(giiContact)}&format=json&flags=m`,
+      2600,
+    );
+    if (res.status === 429 || Number(res.data?.result) < 0) {
+      await markProviderBlocked(db, "getipintel", res.status === 429 ? 10 * 60 * 1000 : 2 * 60 * 60 * 1000);
+      return null;
+    }
+    if (res.ok && res.data?.status === "success") {
+      freshGetIpIntel = true;
+      return { status: "success", result: res.data.result };
+    }
+    return null;
+  })();
+
+  const onionooP = fetchJson(`https://onionoo.torproject.org/details?search=${encoded}&limit=1`, 3200).catch(() => null);
+  const sfsP = fetchJson(`https://api.stopforumspam.org/api?ip=${encoded}&json`, 2800).catch(() => null);
   const rdapP = fetchRdapResilient(encoded).catch(() => null);
-  const ripeRirP = fetchJson(`https://stat.ripe.net/data/rir/data.json?resource=${encoded}`, 3500).catch(() => null);
-  const ripeGeoP = fetchJson(`https://stat.ripe.net/data/maxmind-geo-lite/data.json?resource=${encoded}`, 3500).catch(() => null);
-  // All IP-only RIR/history lookups run concurrently in wave 1; Radar starts early on first resolved ASN.
-  const ripeHistP = fetchJson(`https://stat.ripe.net/data/routing-history/data.json?resource=${encoded}&min_peers=10`, 3000).catch(() => null);
-  const rirCountryP = fetchJson(`https://stat.ripe.net/data/rir-stats-country/data.json?resource=${encoded}`, 3000).catch(() => null);
-  const shodanP = IPV4_RE.test(ip) ? fetchJson(`https://internetdb.shodan.io/${encoded}`, 3000).catch(() => null) : Promise.resolve(null);
+  const ripeRirP = fetchJson(`https://stat.ripe.net/data/rir/data.json?resource=${encoded}`, 3300).catch(() => null);
+  const ripeGeoP = fetchJson(`https://stat.ripe.net/data/maxmind-geo-lite/data.json?resource=${encoded}`, 3300).catch(() => null);
+  const ripeHistP = fetchJson(`https://stat.ripe.net/data/routing-history/data.json?resource=${encoded}&min_peers=10`, 2900).catch(() => null);
+  const rirCountryP = fetchJson(`https://stat.ripe.net/data/rir-stats-country/data.json?resource=${encoded}`, 2900).catch(() => null);
+  const shodanP = IPV4_RE.test(ip) ? fetchJson(`https://internetdb.shodan.io/${encoded}`, 2900).catch(() => null) : Promise.resolve(null);
   const freeThreatP = IPV4_RE.test(ip) ? getFreeThreatIndex().catch(() => null) : Promise.resolve(null);
-  const abuseDbP = abuseKey ? lookupAbuseIpDb(ip, abuseKey, !!opts?.skipAbuseCheck).catch(() => null) : Promise.resolve(null);
 
-  const radarP = earlyAsnPromise.then((asn) => (asn ? fetchRadarBotClass(asn, env) : null));
-  const radarEntityP = earlyAsnPromise.then((asn) => (asn ? fetchRadarAsnEntity(asn, env) : null));
+  const abuseDbP = (async () => {
+    if (d1Risk?.abuseDb) return d1Risk.abuseDb;
+    if (!abusePick.key) return null;
+    const cooldownKey = `abusedb:${abusePick.slotId}`;
+    const blockedInD1 = skipQuotaApis || (await isProviderBlocked(db, cooldownKey));
+    const res = await lookupAbuseIpDb(ip, abusePick.key, blockedInD1).catch(() => null);
+    if (res?.__rateLimited) {
+      await markProviderBlocked(db, cooldownKey, res.delay || 3600000);
+      return null;
+    }
+    if (res?.data && !res.data.fromBlacklist) freshAbuseCheck = true;
+    return res;
+  })();
+
+  const radarP = earlyAsnPromise.then(async (asn) => {
+    if (!asn) return null;
+    const d1Asn = await readD1Cache(db, `asn:${asn}`);
+    if (d1Asn?.risk?.radar) return d1Asn.risk.radar;
+    const data = await fetchRadarBotClass(asn, env);
+    if (db && data) await writeD1Cache(db, `asn:${asn}`, { risk: { value: { radar: data }, ttlSec: ASN_D1_TTL_SEC } });
+    return data;
+  });
+  const radarEntityP = earlyAsnPromise.then(async (asn) => {
+    if (!asn) return null;
+    const d1Asn = await readD1Cache(db, `asn:${asn}`);
+    if (d1Asn?.net?.radarEntity) return d1Asn.net.radarEntity;
+    const data = await fetchRadarAsnEntity(asn, env);
+    if (db && data) await writeD1Cache(db, `asn:${asn}`, { net: { value: { radarEntity: data }, ttlSec: NET_D1_TTL_SEC } });
+    return data;
+  });
+  const peeringDbP = earlyAsnPromise.then((asn) => (asn ? fetchPeeringDbAsn(asn, db) : null));
 
   const primaryChecks: Array<Promise<boolean>> = [
     ipapiP.then((d) => !!(d && d.ip && !d.error)),
+    iplocateP.then((d) => !!(d && d.ip && !d.error)),
     ipqueryP.then((d) => !!(d && d.ip && d.location)),
     ipapiComP.then((d) => !!(d && d.status === "success")),
     ipwhoP.then((d) => !!(d && d.success === true)),
@@ -2199,31 +2718,31 @@ async function fetchFresh(
     ipsbP.then((d) => !!(d && d.country_code)),
     ipguideP.then((d) => !!d?.location),
     ipapicoP.then((d) => !!(d && d.country_code && !d.error)),
+    Promise.resolve(!!openAsn),
   ];
 
-  // Guarantee earlyAsnPromise settles once primary feeds finish if none yielded an ASN.
-  Promise.all(primaryChecks).then(() => {
+  // Guarantee earlyAsnPromise settles once fast sources resolve if OpenASN had no ASN.
+  Promise.all(primaryChecks.slice(0, -1)).then(() => {
     if (!earlyAsnResolved) {
       earlyAsnResolved = true;
       resolveEarlyAsn(0);
     }
   });
 
-  // Wait until at least one primary GeoIP source succeeds (or all primary sources fail).
   await resolveWhenPrimaryReady(primaryChecks);
 
-  // Single bounded budget (~3.2s total) for remaining feeds & Radar; never serialize extra waterfalls.
-  const totalBudgetMs = 3200;
-  const remaining = Math.max(400, totalBudgetMs - (Date.now() - startedAt));
+  const totalBudgetMs = 3600;
+  const remaining = Math.max(600, totalBudgetMs - (Date.now() - startedAt));
 
   const [
-    ipapi, ipquery, ipapiCom, ipwho, geojs, freeip,
+    ipapi, iplocate, ipquery, ipapiCom, ipwho, geojs, freeip,
     ipinfo, ip2loc, ipsb, ipguide, ipapico,
-    proxycheck, onionoo, sfs,
+    proxycheck, scamalytics, getIpIntel, onionoo, sfs,
     rdap, ripeRir, ripeGeo, ripeHist, rirCountryRaw, shodan, freeThreatIdx, abuseDb,
-    radar, radarEntity,
+    radar, radarEntity, peeringDb,
   ] = await Promise.all([
     withSoftDeadline(ipapiP, remaining, null),
+    withSoftDeadline(iplocateP, remaining, null),
     withSoftDeadline(ipqueryP, remaining, null),
     withSoftDeadline(ipapiComP, remaining, null),
     withSoftDeadline(ipwhoP, remaining, null),
@@ -2235,6 +2754,8 @@ async function fetchFresh(
     withSoftDeadline(ipguideP, remaining, null),
     withSoftDeadline(ipapicoP, remaining, null),
     withSoftDeadline(proxycheckP, remaining, null),
+    withSoftDeadline(scamalyticsP, remaining, null),
+    withSoftDeadline(getIpIntelP, remaining, null),
     withSoftDeadline(onionooP, remaining, null),
     withSoftDeadline(sfsP, remaining, null),
     withSoftDeadline(rdapP, remaining, null),
@@ -2247,10 +2768,13 @@ async function fetchFresh(
     withSoftDeadline(abuseDbP, remaining, null),
     withSoftDeadline(radarP, remaining, null),
     withSoftDeadline(radarEntityP, remaining, null),
+    withSoftDeadline(peeringDbP, remaining, null),
   ]);
 
   const anyPrimaryOk =
+    !!openAsn ||
     (ipapi && ipapi.ip && !ipapi.error) ||
+    (iplocate && iplocate.ip && !iplocate.error) ||
     (ipquery && ipquery.ip && ipquery.location) ||
     (ipapiCom && ipapiCom.status === "success") ||
     (ipwho && ipwho.success === true) ||
@@ -2264,21 +2788,44 @@ async function fetchFresh(
 
   if (!anyPrimaryOk) throw new Error("upstream_unavailable");
 
+  const netPatch: Record<string, unknown> = { ...(d1Net || {}) };
+  let hasNetWrite = false;
+  if (freshIpapiRisk && ipapi) { netPatch.ipapi = ipapi; hasNetWrite = true; }
+  if (freshIplocate && iplocate) { netPatch.iplocate = iplocate; hasNetWrite = true; }
+
+  const riskPatch: Record<string, unknown> = { ...(d1Risk || {}) };
+  let hasRiskWrite = false;
+  if (freshProxycheck && proxycheck) { riskPatch.proxycheck = proxycheck; hasRiskWrite = true; }
+  if (freshAbuseCheck && abuseDb) { riskPatch.abuseDb = abuseDb; hasRiskWrite = true; }
+  if (freshGetIpIntel && getIpIntel) { riskPatch.getIpIntel = getIpIntel; hasRiskWrite = true; }
+  if (freshScam && scamalytics) { riskPatch.scamalytics = scamalytics; hasRiskWrite = true; }
+
   const rdapQuickCC = extractRdapInfo(rdap).countryCode;
   const needRirCountry = !rdapQuickCC && !normalizeCountryCode(ripeRir?.data?.rirs?.[0]?.country);
   const rirCountry = needRirCountry ? rirCountryRaw : null;
   const freeThreat = matchFreeThreatIndex(ip, freeThreatIdx);
 
-  return buildReport(
+  const report = buildReport(
     ip,
     {
-      ipapi, ipquery, ipapiCom, ipwho, geojs, freeip,
+      ipapi, iplocate, peeringDb, openAsn, ipquery, ipapiCom, ipwho, geojs, freeip,
       ipinfo, ip2loc, ipsb, ipguide, ipapico,
-      proxycheck, onionoo, sfs,
+      proxycheck, getIpIntel, scamalytics, onionoo, sfs,
       rdap, rirCountry, ripeRir, ripeGeo, ripeHist, shodan, radar, radarEntity, abuseDb, freeThreat,
     },
     queriedDomain,
   );
+
+  if (db && (hasNetWrite || hasRiskWrite)) {
+    const { queriedDomain: _q, connection: _c, ...cleanReport } = report;
+    await writeD1Cache(db, ip, {
+      report: { value: cleanReport, ttlSec: REPORT_D1_TTL_SEC },
+      ...(hasNetWrite ? { net: { value: netPatch, ttlSec: NET_D1_TTL_SEC } } : {}),
+      ...(hasRiskWrite ? { risk: { value: riskPatch, ttlSec: RISK_D1_TTL_SEC } } : {}),
+    });
+  }
+
+  return report;
 }
 
 function cacheReport(ip: string, report: Report) {
@@ -2295,24 +2842,46 @@ async function lookup(
   ip: string,
   queriedDomain?: string,
   env?: Record<string, unknown>,
-  opts?: { skipAbuseCheck?: boolean },
+  opts?: { skipQuotaApis?: boolean; assetOrigin?: string; forceRefresh?: boolean },
 ): Promise<Report> {
-  const hit = cache.get(ip);
-  if (hit && Date.now() - hit.at < CACHE_TTL) {
-    return queriedDomain ? { ...hit.report, queriedDomain } : hit.report;
+  const forceRefresh = !!opts?.forceRefresh;
+  if (!forceRefresh) {
+    const hit = cache.get(ip);
+    if (hit && Date.now() - hit.at < CACHE_TTL) {
+      return queriedDomain ? { ...hit.report, queriedDomain } : hit.report;
+    }
+
+    const edgeReportPath = `/__report/v5/${encodeURIComponent(ip)}`;
+    const edgeHit = await readEdgeJson<Report>(edgeReportPath);
+    if (edgeHit && edgeHit.ok) {
+      cacheReport(ip, edgeHit);
+      return queriedDomain ? { ...edgeHit, queriedDomain } : edgeHit;
+    }
   }
 
-  const edgeReportPath = `/__report/v4/${encodeURIComponent(ip)}`;
-  const edgeHit = await readEdgeJson<Report>(edgeReportPath);
-  if (edgeHit && edgeHit.ok) {
-    cacheReport(ip, edgeHit);
-    return queriedDomain ? { ...edgeHit, queriedDomain } : edgeHit;
+  const db = getD1(env);
+  const d1Entry = !forceRefresh ? await readD1Cache(db, ip) : null;
+  if (!forceRefresh && d1Entry?.report?.ok) {
+    cacheReport(ip, d1Entry.report);
+    const edgeReportPath = `/__report/v5/${encodeURIComponent(ip)}`;
+    await writeEdgeJson(edgeReportPath, d1Entry.report, REPORT_D1_TTL_SEC);
+    return queriedDomain ? { ...d1Entry.report, queriedDomain } : d1Entry.report;
   }
 
-  const report = await fetchFresh(ip, queriedDomain, env, opts);
+  const report = await fetchFresh(ip, queriedDomain, env, {
+    skipQuotaApis: opts?.skipQuotaApis,
+    assetOrigin: opts?.assetOrigin,
+    db,
+    d1Net: d1Entry?.net || null,
+    d1Risk: d1Entry?.risk || null,
+  });
   cacheReport(ip, report);
+  const edgeReportPath = `/__report/v5/${encodeURIComponent(ip)}`;
   const { queriedDomain: _omitDomain, connection: _omitConn, ...edgePayload } = report;
-  await writeEdgeJson(edgeReportPath, edgePayload, CACHE_TTL_SEC);
+  await writeEdgeJson(edgeReportPath, edgePayload, REPORT_D1_TTL_SEC);
+  if (db) {
+    await writeD1Cache(db, ip, { report: { value: edgePayload, ttlSec: REPORT_D1_TTL_SEC } });
+  }
   return report;
 }
 
@@ -3031,7 +3600,7 @@ export async function handler(req: Request, env?: Record<string, unknown>): Prom
       const targetIp = publicIp(payload?.ip);
       if (!targetIp) return json({ ok: false, error: "invalid_ip", message: "Invalid IP address" }, 400);
       const lang = normalizeLang(payload?.lang);
-      const report = await lookup(targetIp, undefined, env);
+      const report = await lookup(targetIp, undefined, env, { assetOrigin: url.origin });
       return json(await generateAiReport(report, payload?.clientEnv || null, lang, env));
     } catch {
       return json({ ok: false, error: "ai_failed", message: "AI analysis failed" }, 500);
@@ -3100,7 +3669,11 @@ export async function handler(req: Request, env?: Record<string, unknown>): Prom
   }
 
   try {
-    const report = await lookup(ip, queriedDomain, env, { skipAbuseCheck: isCrawlerRequest(req) });
+    const report = await lookup(ip, queriedDomain, env, {
+      skipQuotaApis: isCrawlerRequest(req),
+      assetOrigin: url.origin,
+      forceRefresh: url.searchParams.get("refresh") === "1",
+    });
     const conn = connectionMetaFromReq(req);
     return json(conn ? { ...report, connection: conn } : report);
   } catch {

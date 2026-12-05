@@ -44,6 +44,7 @@ IPSpot 是一个轻量、无数据库依赖的 IP 情报与浏览器网络环境
 ```text
 .
 ├── web/                        # 前端静态资源（Pages 构建输出目录）
+│   ├── data/                   # OpenASN 静态二进制底座（GitHub Actions 每日同步）
 │   ├── index.html              # 默认简体中文入口（canonical: https://ipspot.org/）
 │   ├── en/index.html           # 英文入口（canonical: https://ipspot.org/en/）
 │   ├── styles.css              # 深浅主题变量、底纹纹理与动效样式
@@ -52,7 +53,11 @@ IPSpot 是一个轻量、无数据库依赖的 IP 情报与浏览器网络环境
 ├── functions/functions/v1/
 │   └── app.ts                  # Cloudflare Pages Functions 路由 (/functions/v1/app)
 ├── lib/
-│   └── handler.ts              # 共享无状态后端核心（聚合、评分、反查、AI 容灾）
+│   ├── openasn.ts              # OpenASN 二进制读取器（0 外部 API 消耗）
+│   ├── d1-cache.ts             # Cloudflare D1 全局缓存与跨节点限流冷却
+│   └── handler.ts              # 共享无状态后端核心（聚合、真实风控分融合、AI 容灾）
+├── scripts/
+│   └── sync-openasn.mjs        # OpenASN 二进制数据校验同步脚本
 ├── deno/
 │   └── index.ts                # Deno Deploy 入口
 └── dev/
@@ -85,8 +90,9 @@ node dev/serve.mjs
 **Cloudflare Pages（推荐）**
 
 1. 绑定 GitHub 仓库后，构建预设选择 **`None`**，构建命令留空，输出目录填 **`web`**。
-2. 如需零密钥启用内置 AI：在项目 **Settings -> Bindings -> Add** 中添加 **Workers AI**，变量名设为 **`AI`** 后重新部署。
-3. 如需附加商业情报源或备用大模型，在 **Environment Variables** 中配置对应 Key 即可。
+2. 如需开启全站跨区域共享缓存（免费 500 万读/10 万写每日）：在 **Settings -> Bindings -> Add -> D1 database** 创建并绑定数据库，变量名设为 **`DB`**（代码会在首次请求时自动建表）。
+3. 如需零密钥启用内置 AI：在项目 **Settings -> Bindings -> Add** 中添加 **Workers AI**，变量名设为 **`AI`** 后重新部署。
+4. 可选商业情报源 Key（全部支持逗号分隔多 Key 轮询）：`IPLOCATE_KEY`、`PROXYCHECK_KEY`、`IPAPI_IS_KEY`、`ABUSEIPDB_KEY`、`CF_RADAR_TOKEN`。
 
 <a id="api"></a>
 
@@ -131,6 +137,7 @@ IPSpot is a lightweight, database-free IP intelligence and browser environment d
 ```text
 .
 ├── web/                        # Static frontend assets (Cloudflare Pages output directory)
+│   ├── data/                   # OpenASN static binary datasets (auto-synced via GitHub Actions)
 │   ├── index.html              # Default zh-CN entry (canonical: https://ipspot.org/)
 │   ├── en/index.html           # English entry (canonical: https://ipspot.org/en/)
 │   ├── styles.css              # Dark/light themes, canvas textures, and motion system
@@ -139,7 +146,11 @@ IPSpot is a lightweight, database-free IP intelligence and browser environment d
 ├── functions/functions/v1/
 │   └── app.ts                  # Cloudflare Pages Functions handler (/functions/v1/app)
 ├── lib/
+│   ├── openasn.ts              # Zero-limit OpenASN binary IPv4/IPv6 reader
+│   ├── d1-cache.ts             # Cloudflare D1 global cache & cross-PoP cooldown store
 │   └── handler.ts              # Shared stateless backend core
+├── scripts/
+│   └── sync-openasn.mjs        # SHA256-verified OpenASN dataset sync script
 ├── deno/
 │   └── index.ts                # Deno Deploy entrypoint
 └── dev/
@@ -162,7 +173,8 @@ Open `http://127.0.0.1:4173/` (`http://127.0.0.1:4173/en/` for English).
 ### Cloudflare Pages Deployment
 
 1. Connect the GitHub repository with **Framework preset**: `None`, **Build command**: empty, and **Build output directory**: `web`.
-2. To enable free zero-key LLM diagnostics, go to **Settings -> Bindings -> Add -> Workers AI** and bind it as **`AI`**, then redeploy.
+2. Optional global cache for high traffic (5M reads / 100k writes/day free): create a **D1 database** and bind it as **`DB`** under **Settings -> Bindings** (schema auto-initializes on first request).
+3. To enable free zero-key LLM diagnostics, go to **Settings -> Bindings -> Add -> Workers AI** and bind it as **`AI`**, then redeploy.
 
 ### Public API
 

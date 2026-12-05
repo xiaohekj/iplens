@@ -1,0 +1,36 @@
+name: Sync OpenASN Static Datasets
+
+on:
+  schedule:
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Sync OpenASN binaries
+        run: node scripts/sync-openasn.mjs
+
+      - name: Commit updated datasets
+        run: |
+          if [ -n "$(git status --porcelain web/data)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add web/data
+            git commit -m "chore(data): sync OpenASN IPv4/IPv6 static datasets"
+            git push
+          else
+            echo "No changes to commit."
+          fi
