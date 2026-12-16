@@ -1,17 +1,17 @@
 {
   "source": "openasn/openasn",
   "license": "CC0-1.0",
-  "syncedAt": "2026-12-16T00:22:21.015Z",
-  "buildId": "2026-12-15T23:05:28Z",
+  "syncedAt": "2026-12-16T15:24:02.912Z",
+  "buildId": "2026-12-16T14:23:18Z",
   "builtAt": "",
   "files": {
     "openasn-ipv4.bin": {
-      "sha256": "94d0acb3b78628e63f374cb7ccf96a85130dec3dfc0bdcb3249071e948a01782",
-      "bytes": 6022882
+      "sha256": "a12a218af9e526d7aaac5f3fe7298ec7661e6ed7d748200a065654cb7c0ae796",
+      "bytes": 6023558
     },
     "openasn-ipv6.bin": {
-      "sha256": "58a2376ba2816e29d02a267adf832266f8848da43627aa869c1bffb80b06f956",
-      "bytes": 3646854
+      "sha256": "ca9f38570aa0d284afb9d7efb753cd72681c2aa63fbe4fbcf905203b0a8476aa",
+      "bytes": 3647196
     }
   }
 }
