@@ -3120,6 +3120,21 @@ if (document.fonts && document.fonts.ready) {
   document.fonts.ready.then(moveGlider).catch(() => {});
 }
 
+// Zooproxy top banner: 2026-12-19 to 2027-01-17 (30 days)
+const topAdLink = $("ad-zooproxy-top");
+if (topAdLink) {
+  topAdLink.addEventListener("click", () => {
+    try {
+      if (typeof window !== "undefined" && typeof window.gtag === "function") {
+        window.gtag("event", "ad_click", {
+          ad_slot: "top_banner",
+          advertiser: "zooproxy",
+        });
+      }
+    } catch { /* never block ad navigation */ }
+  });
+}
+
 /* Init */
 applyStaticI18n();
 route();

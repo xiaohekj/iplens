@@ -216,8 +216,31 @@ a:hover { text-decoration: underline; }
 /* ================= Hero & Radar Scan Animation ================= */
 .hero {
   position: relative; overflow: hidden;
-  padding: clamp(46px, 7.5vh, 78px) 16px clamp(36px, 5.8vh, 60px);
+  padding: 0 0 clamp(36px, 5.8vh, 60px);
   text-align: center;
+}
+/* Zooproxy top banner: 2026-12-19 to 2027-01-17 (30 days) */
+.hero-ad-banner {
+  position: relative; z-index: 1;
+  width: 100%; max-width: 760px;
+  margin: 14px auto 16px;
+  padding: 0 16px;
+}
+.hero-ad-link {
+  display: block; max-width: 728px; margin: 0 auto;
+  border-radius: 8px; overflow: hidden;
+  border: 1px solid var(--line);
+  text-decoration: none !important;
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.hero-ad-link:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow);
+  transform: translateY(-1px);
+}
+.hero-ad-img {
+  display: block; width: 100%; height: auto;
+  border-radius: 8px;
 }
 .radar-bg {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -234,7 +257,7 @@ a:hover { text-decoration: underline; }
 .blip.b3 { animation-delay: 2.2s; }
 @keyframes blip { 0%, 100% { opacity: 0.18; } 50% { opacity: 1; } }
 
-.hero-inner { position: relative; max-width: 780px; margin: 0 auto; }
+.hero-inner { position: relative; max-width: 812px; margin: 0 auto; padding: clamp(12px, 2.6vh, 24px) 16px 0; }
 .eyebrow {
   display: inline-flex; align-items: center; gap: 9px;
   font-family: var(--font-num); font-size: 11.5px; font-weight: 600;
@@ -836,7 +859,9 @@ a:hover { text-decoration: underline; }
 
 @media (max-width: 640px) {
   .sheet { padding: 0 12px; }
-  .hero { padding: 34px 12px 26px; }
+  .hero { padding: 0 0 26px; }
+  .hero-ad-banner { margin: 12px auto 14px; padding: 0 16px; }
+  .hero-inner { padding: 8px 12px 0; }
   .eyebrow { font-size: 10.5px; letter-spacing: 0.16em; margin-bottom: 10px; }
   .hero h1 { font-size: clamp(24px, 7.6vw, 34px); margin-bottom: 10px; }
   .hero-sub { font-size: 12.5px; margin-bottom: 20px; }
