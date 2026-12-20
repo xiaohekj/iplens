@@ -1503,6 +1503,13 @@ function applyStaticI18n() {
   syncThemeUI();
   renderHistory();
   updateSeoTitle(state.currentView, state.current);
+  const topAdImg = $("ad-zooproxy-top")?.querySelector("img");
+  if (topAdImg) {
+    const adSrc = (state.lang === "en" || state.lang === "ja")
+      ? "/ads/zooproxy-728x90-en.jpg"
+      : "/ads/zooproxy-728x90.png";
+    if (topAdImg.getAttribute("src") !== adSrc) topAdImg.setAttribute("src", adSrc);
+  }
   if (typeof moveGlider === "function") requestAnimationFrame(moveGlider);
 }
 
